@@ -12,7 +12,11 @@ services:
   scylla:
     image: scylladb/scylla:2025.1
     # Small footprint for laptops. Never use these flags in production.
-    command: --smp 1 --memory 1G --overprovisioned 1 --developer-mode 1
+    # The broadcast address tells drivers to reconnect to 127.0.0.1:9042 (the published port)
+    # instead of the container's IP, which macOS and Windows hosts cannot reach.
+    command: >-
+      --smp 1 --memory 1G --overprovisioned 1 --developer-mode 1
+      --rpc-address 0.0.0.0 --broadcast-rpc-address 127.0.0.1
     ports:
       - "9042:9042"   # CQL
     volumes:
