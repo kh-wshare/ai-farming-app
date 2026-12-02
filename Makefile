@@ -5,7 +5,7 @@ ifneq (,$(wildcard .env))
 include .env
 export
 endif
-.PHONY: help up down schema schema-status seed ingest engine api loadsim web mobile test it loadtest lint
+.PHONY: help install up down schema schema-status seed ingest engine api loadsim web mobile test it loadtest lint
 
 help: ## List commands
 	@grep -hE '^[a-z-]+:.*##' $(firstword $(MAKEFILE_LIST)) | awk -F':.*## ' '{printf "  %-10s %s\n", $$1, $$2}'
@@ -44,7 +44,12 @@ web: ## Run the agronomist dashboard on :5173
 mobile: ## Start Expo (scan the QR code with Expo Go or run on a simulator)
 	cd mobile && npm run start
 
+install: ## Install web and mobile dependencies from their lockfiles (npm ci)
+	cd web && npm ci
+	cd mobile && npm ci
+
 test: ## Lint, unit tests and builds, same as CI (no database needed)
+	@for app in web mobile; do [ -d $$app/node_modules ] || { echo "$$app/node_modules is missing: run make install first"; exit 1; }; done
 	cd backend && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 	cd web && npm run lint && npm run build
 	cd mobile && npm run lint && npm run typecheck

@@ -38,6 +38,7 @@ Rust (stable, 1.88+), Node 22, Docker with Compose. For the mobile app: the Expo
 
 ```bash
 cp .env.example .env   # make loads it; see docs/config-and-secrets.md
+make install   # web and mobile npm dependencies
 make up        # ScyllaDB, MQTT, NATS, Prometheus, Grafana
 make schema    # keyspace + tables (farm-migrate; `make schema-status` to inspect)
 make seed      # demo farmer, farm, 3 fields, 1 sensor
