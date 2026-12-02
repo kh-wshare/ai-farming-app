@@ -163,12 +163,14 @@ Each iteration is an **evaluation**. When an evaluation produces a new recommend
 
 ## 4. Data model (CQL)
 
-Keyspace and replication:
+The tables below are applied by `farm-migrate` from `schema/V###__name.cql` (see `schema/README.md`). Migration files name tables without a keyspace; they are applied inside `SCYLLA_KEYSPACE`. Each applied file is recorded in `schema_migrations` with its checksum, and every service refuses to start if a migration is missing.
+
+Keyspace and replication (created by farm-migrate from `SCYLLA_REPLICATION`):
 
 ```sql
 CREATE KEYSPACE farm WITH replication = {
   'class': 'NetworkTopologyStrategy', 'dc1': 3
-} AND tablets = {'enabled': true};
+} AND tablets = {'enabled': false};   -- counter tables need vnodes on ScyllaDB 2025.1; revisit on upgrade
 ```
 
 ### 4.1 Hot-path tables
@@ -300,7 +302,7 @@ CREATE TABLE farm.outbreaks_by_region (
 CREATE TABLE farm.users (user_id uuid PRIMARY KEY, phone text, name text, role text, lang text, created_at timestamp);
 CREATE TABLE farm.users_by_phone (phone text PRIMARY KEY, user_id uuid);
 CREATE TABLE farm.farms_by_owner (owner_id uuid, farm_id uuid, name text, PRIMARY KEY (owner_id, farm_id));
-CREATE TABLE farm.fields_by_farm (farm_id uuid, field_id uuid, name text, crop text, boundary text, PRIMARY KEY (farm_id, field_id));
+CREATE TABLE farm.fields_by_farm (farm_id uuid, field_id uuid, name text, crop text, area_ha float, boundary text, PRIMARY KEY (farm_id, field_id));
 CREATE TABLE farm.devices (device_id uuid PRIMARY KEY, field_id uuid, kind text, key_hash text, created_at timestamp);
 CREATE TABLE farm.device_status (device_id uuid PRIMARY KEY, last_seen timestamp, battery float, firmware text);
 CREATE TABLE farm.fields_by_cell (grid_cell text, field_id uuid, PRIMARY KEY (grid_cell, field_id));   -- weather fan-out (UC-4)

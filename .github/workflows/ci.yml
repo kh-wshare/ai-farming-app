@@ -62,13 +62,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: backend
-      - name: Build tests
-        run: cargo test --workspace --no-run
+      - name: Build tests and farm-migrate
+        run: |
+          cargo test --workspace --no-run
+          cargo build -p farm-migrate
         working-directory: backend
       - name: Wait for ScyllaDB and apply schema/
         run: |
           docker compose up -d --wait scylla
-          scripts/migrate.sh local
+          backend/target/debug/farm-migrate
+          backend/target/debug/farm-migrate status
       - name: Integration tests
         run: cargo test --workspace -- --ignored
         working-directory: backend
@@ -89,12 +92,12 @@ jobs:
         with:
           workspaces: backend
       - name: Build services
-        run: cargo build --profile loadtest -p farm-ingest -p farm-engine -p farm-loadsim
+        run: cargo build --profile loadtest -p farm-ingest -p farm-engine -p farm-loadsim -p farm-migrate
         working-directory: backend
       - name: Wait for ScyllaDB and apply schema/
         run: |
           docker compose up -d --wait scylla mqtt nats
-          scripts/migrate.sh local
+          backend/target/loadtest/farm-migrate
       - name: Load test
         run: scripts/loadtest.sh
       - name: Upload report, logs and metrics

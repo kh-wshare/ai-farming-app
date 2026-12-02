@@ -18,7 +18,7 @@ docs(spec): add sensor_hourly rollup table
 ```
 
 Types: `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `build`, `ci`, `chore`.
-Scopes: `common`, `ingest`, `engine`, `models`, `api`, `notify`, `loadsim`, `schema`, `web`, `mobile`, `deploy`, `spec`.
+Scopes: `common`, `ingest`, `engine`, `models`, `api`, `notify`, `loadsim`, `migrate`, `schema`, `web`, `mobile`, `deploy`, `spec`.
 
 ## Pull requests
 

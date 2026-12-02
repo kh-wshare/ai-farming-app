@@ -2,7 +2,7 @@
 # (see README "Run it locally") and connect to these containers on localhost.
 #
 #   docker compose up -d          start everything
-#   scripts/migrate.sh            create keyspace + tables
+#   make schema                   create keyspace + tables (farm-migrate)
 #   scripts/seed.sh               load sample data
 #
 # For production-grade database dashboards, run the Scylla Monitoring Stack separately:
