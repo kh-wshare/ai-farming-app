@@ -16,10 +16,18 @@
     @variant light {
       --accent: oklch(0.527 0.137 150.07);
       --accent-foreground: oklch(1 0 0);
+      /* Water: irrigation chips and amounts in the design. */
+      --water: oklch(0.55 0.19 258);
     }
     @variant dark {
       --accent: oklch(0.72 0.17 150);
       --accent-foreground: oklch(0.2 0.03 150);
+      --water: oklch(0.72 0.14 250);
     }
   }
+}
+
+@theme inline {
+  --color-water: var(--water);
+  --color-water-soft: color-mix(in oklab, var(--water) 15%, transparent);
 }

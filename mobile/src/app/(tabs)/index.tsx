@@ -1,94 +1,108 @@
-import { Button, Card, Chip, Typography } from "heroui-native";
-import { type JSX, useEffect, useState } from "react";
-import { ScrollView, View } from "react-native";
+// Screen 2 · Home: weather, today's advice, fields (design canvas; FR-09, FR-17 offline).
+// The feed and its offline copy come from FeedProvider (lib/feed.tsx).
+import { useRouter } from "expo-router";
+import { Card, Chip, Skeleton, Typography } from "heroui-native";
+import { type JSX, useState } from "react";
+import { Alert, RefreshControl, ScrollView, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 
-import { api, DEMO_FARMER_ID, type FeedItem } from "@/lib/api";
-
-// Shown until the API answers, and when it can't be reached (offline mode, FR-17).
-const SAMPLE_ADVICE: FeedItem = {
-  created_at: "",
-  field_id: "33333333-3333-3333-3333-333333333301",
-  decision_id: "",
-  title: "Water North paddy now",
-  reason: "Soil moisture is 18%, below the 25% target. No rain is forecast for 3 days.",
-  confidence: 0.92,
-  status: "new",
-};
-
-const FIELDS = [
-  { name: "North paddy", detail: "Rice · Tillering · 2.1 ha", moisture: 18, tone: "danger" as const },
-  { name: "River plot", detail: "Rice · Heading · 1.4 ha", moisture: 34, tone: "success" as const },
-  { name: "Vegetable garden", detail: "Chili · Flowering · 0.3 ha", moisture: 24, tone: "warning" as const },
-];
+import { AdviceCard } from "@/components/home/advice-card";
+import { FieldsCard } from "@/components/home/fields-card";
+import { HomeHeader } from "@/components/home/home-header";
+import { WeatherCard } from "@/components/home/weather-card";
+import { OfflineBanner } from "@/components/offline-banner";
+import { TextLink } from "@/components/text-link";
+import { useAuth } from "@/lib/auth";
+import { useFeed } from "@/lib/feed";
+import { useI18n } from "@/lib/i18n";
+import { adviceHref, fieldHref } from "@/lib/routes";
+import { SAMPLE_FIELDS, SAMPLE_WEATHER } from "@/lib/sample-data";
+import { useAnswer } from "@/lib/use-answer";
 
 export default function HomeTab(): JSX.Element {
-  const [advice, setAdvice] = useState<FeedItem>(SAMPLE_ADVICE);
-  const [offline, setOffline] = useState(false);
+  const router = useRouter();
+  const { t } = useI18n();
+  const { session, signOut } = useAuth();
+  const feed = useFeed();
+  const { busy, send } = useAnswer();
+  const [refreshing, setRefreshing] = useState(false);
 
-  useEffect(() => {
-    api
-      .feed(DEMO_FARMER_ID, 1)
-      .then(({ items }) => {
-        if (items[0]) setAdvice(items[0]);
-        setOffline(false);
-      })
-      .catch(() => setOffline(true));
-  }, []);
+  async function refresh(): Promise<void> {
+    setRefreshing(true);
+    await feed.refresh();
+    setRefreshing(false);
+  }
+
+  const pending = feed.items.filter((i) => i.status === "new");
+  const advice = pending[0];
+
+  function confirmSignOut(): void {
+    Alert.alert(t("home.signOutTitle"), undefined, [
+      { text: t("home.cancel"), style: "cancel" },
+      { text: t("home.signOut"), style: "destructive", onPress: () => void signOut() },
+    ]);
+  }
 
   return (
     <SafeAreaView className="flex-1 bg-background" edges={["top"]}>
-      <ScrollView contentContainerClassName="gap-4 px-4 pb-8 pt-2">
-        <View>
-          <Typography.Paragraph type="body-sm" color="muted">
-            Today
-          </Typography.Paragraph>
-          <Typography.Heading type="h2">Good morning</Typography.Heading>
+      <ScrollView
+        contentContainerClassName="gap-5 px-4 pb-8 pt-2"
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => void refresh()} />}
+      >
+        <HomeHeader
+          name={session?.user.name ?? ""}
+          hasUnread={pending.length > 0}
+          onAlerts={() => router.push("/alerts")}
+          onAccount={confirmSignOut}
+        />
+
+        {feed.state === "offline" && <OfflineBanner savedAt={feed.savedAt} />}
+
+        <WeatherCard weather={SAMPLE_WEATHER} />
+
+        <View className="gap-3">
+          <View className="flex-row items-center justify-between">
+            <Typography.Heading type="h5">{t("home.attention")}</Typography.Heading>
+            {pending.length > 0 && (
+              <Chip color="success" variant="soft" size="sm">
+                {t("home.newCount", { count: pending.length })}
+              </Chip>
+            )}
+          </View>
+
+          {feed.state === "loading" ? (
+            <Card>
+              <Card.Body className="gap-3">
+                <Skeleton className="h-7 w-28 rounded-full" />
+                <Skeleton className="h-6 w-3/4 rounded-md" />
+                <Skeleton className="h-12 w-full rounded-md" />
+                <Skeleton className="h-12 w-full rounded-2xl" />
+              </Card.Body>
+            </Card>
+          ) : advice ? (
+            <AdviceCard
+              advice={advice}
+              busy={busy}
+              onStart={() => void send(advice, "accept")}
+              onLater={() => void send(advice, "snooze")}
+              onDetails={() => router.push(adviceHref(advice))}
+            />
+          ) : (
+            <Card>
+              <Card.Body>
+                <Typography.Paragraph color="muted">{t("home.allDone")}</Typography.Paragraph>
+              </Card.Body>
+            </Card>
+          )}
         </View>
 
-        {offline && (
-          <Chip color="default" variant="soft">
-            Offline · showing saved data
-          </Chip>
-        )}
-
-        <Card>
-          <Card.Header className="flex-row items-center justify-between">
-            <Chip color="accent" variant="soft" size="sm">
-              Irrigation
-            </Chip>
-            <Typography.Paragraph type="body-xs" color="muted">
-              {Math.round(advice.confidence * 100)}% confident
-            </Typography.Paragraph>
-          </Card.Header>
-          <Card.Body className="gap-1">
-            <Card.Title>{advice.title}</Card.Title>
-            <Card.Description>{advice.reason}</Card.Description>
-          </Card.Body>
-          <Card.Footer className="flex-row gap-2">
-            <Button className="flex-1">Start watering</Button>
-            <Button variant="secondary">Later</Button>
-          </Card.Footer>
-        </Card>
-
-        <Typography.Heading type="h5">Your fields</Typography.Heading>
-        <Card>
-          <Card.Body className="gap-4">
-            {FIELDS.map((f) => (
-              <View key={f.name} className="flex-row items-center justify-between gap-3">
-                <View className="flex-1">
-                  <Typography weight="semibold">{f.name}</Typography>
-                  <Typography.Paragraph type="body-xs" color="muted">
-                    {f.detail}
-                  </Typography.Paragraph>
-                </View>
-                <Chip color={f.tone} variant="soft" size="sm">
-                  {`${f.moisture}%`}
-                </Chip>
-              </View>
-            ))}
-          </Card.Body>
-        </Card>
+        <View className="gap-3">
+          <View className="flex-row items-center justify-between">
+            <Typography.Heading type="h5">{t("home.yourFields")}</Typography.Heading>
+            <TextLink onPress={() => router.push("/fields")}>{t("home.seeAll")}</TextLink>
+          </View>
+          <FieldsCard fields={SAMPLE_FIELDS} onOpen={(id) => router.push(fieldHref(id))} />
+        </View>
       </ScrollView>
     </SafeAreaView>
   );
