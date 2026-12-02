@@ -78,6 +78,8 @@ impl Store {
             .build()
             .await
             .with_context(|| format!("cannot connect to ScyllaDB at {:?}", cfg.scylla_nodes))?;
+        // Before preparing: a missing table is then one clear error, not a failed prepare.
+        crate::schema::check(&session, &cfg.scylla_keyspace, crate::schema::MIGRATIONS).await?;
 
         let t = cfg.db_timeout;
         let q = Statements {

@@ -230,6 +230,57 @@ impl WorkerConfig {
     }
 }
 
+/// How farm-migrate creates the keyspace. Kept apart from [`Config`] because only the
+/// migration runner needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaConfig {
+    /// `SCYLLA_REPLICATION`: `datacenter:factor` pairs, e.g. `dc1:3` or `dc1:3,dc2:3`
+    /// (NetworkTopologyStrategy). Local default `datacenter1:1`, the docker-compose node.
+    /// Required outside local. Only used when the keyspace does not exist yet.
+    pub replication: Vec<(String, u32)>,
+}
+
+impl SchemaConfig {
+    pub fn from_env() -> Result<Self> {
+        Self::from_lookup(env_lookup)
+    }
+
+    /// Same as [`SchemaConfig::from_env`], reading variables through `lookup`.
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let mut r = Reader::new(&lookup);
+        let raw = r.address("SCYLLA_REPLICATION", "datacenter1:1");
+        let mut replication = Vec::new();
+        for pair in raw.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            let parsed = pair.split_once(':').and_then(|(dc, rf)| {
+                let dc = dc.trim();
+                let rf: u32 = rf.trim().parse().ok()?;
+                let valid = !dc.is_empty()
+                    && dc
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+                (valid && rf > 0).then(|| (dc.to_owned(), rf))
+            });
+            match parsed {
+                Some(p) if replication.iter().any(|(dc, _)| *dc == p.0) => {
+                    r.fail(format!(
+                        "SCYLLA_REPLICATION names datacenter {:?} twice",
+                        p.0
+                    ));
+                }
+                Some(p) => replication.push(p),
+                None => r.fail(format!(
+                    "SCYLLA_REPLICATION: {pair:?} is not datacenter:factor (e.g. dc1:3)"
+                )),
+            }
+        }
+        if replication.is_empty() && !raw.is_empty() {
+            r.fail("SCYLLA_REPLICATION has no datacenter:factor pairs".into());
+        }
+        r.finish()?;
+        Ok(Self { replication })
+    }
+}
+
 fn env_lookup(key: &str) -> Option<String> {
     std::env::var(key).ok()
 }
@@ -403,6 +454,43 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    #[test]
+    fn schema_config_defaults_to_the_local_node() {
+        let cfg = SchemaConfig::from_lookup(lookup(&[])).expect("local default");
+        assert_eq!(cfg.replication, vec![("datacenter1".to_owned(), 1)]);
+    }
+
+    #[test]
+    fn schema_config_parses_several_datacenters() {
+        let cfg = SchemaConfig::from_lookup(lookup(&[
+            ("APP_ENV", "production"),
+            ("SCYLLA_REPLICATION", "dc1:3, dc-2:3"),
+        ]))
+        .expect("valid");
+        assert_eq!(
+            cfg.replication,
+            vec![("dc1".to_owned(), 3), ("dc-2".to_owned(), 3)]
+        );
+    }
+
+    #[test]
+    fn schema_config_requires_replication_outside_local_and_rejects_bad_pairs() {
+        let err = SchemaConfig::from_lookup(lookup(&[("APP_ENV", "staging")]))
+            .expect_err("required")
+            .to_string();
+        assert!(err.contains("SCYLLA_REPLICATION is required"), "{err}");
+
+        let err = SchemaConfig::from_lookup(lookup(&[(
+            "SCYLLA_REPLICATION",
+            "dc1:0,dc'x:3,dc2,dc3:3,dc3:1",
+        )]))
+        .expect_err("invalid")
+        .to_string();
+        for bad in ["\"dc1:0\"", "\"dc'x:3\"", "\"dc2\"", "dc3\" twice"] {
+            assert!(err.contains(bad), "{bad} missing from: {err}");
+        }
+    }
 
     const ALL: Uses = Uses {
         mqtt: true,

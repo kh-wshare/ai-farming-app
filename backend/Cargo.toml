@@ -8,6 +8,7 @@ members = [
     "crates/farm-api",
     "crates/farm-notify",
     "crates/farm-loadsim",
+    "crates/farm-migrate",
 ]
 
 [workspace.package]
@@ -39,6 +40,7 @@ tower-http = { version = "0.6", features = ["trace", "cors", "compression-gzip"]
 rumqttc = "0.24"
 async-nats = "0.42"
 rand = "0.9"
+sha2 = "0.10"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

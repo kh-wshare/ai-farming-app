@@ -1,0 +1,18 @@
+[package]
+name = "farm-migrate"
+description = "Applies schema/ migrations to ScyllaDB: creates the keyspace, records versions and checksums"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+farm-common.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+scylla.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true
