@@ -68,9 +68,13 @@ pub struct DecisionRecord<'a> {
 
 impl Store {
     pub async fn connect(cfg: &Config) -> Result<Self> {
-        let session = SessionBuilder::new()
+        let mut builder = SessionBuilder::new()
             .known_nodes(&cfg.scylla_nodes)
-            .use_keyspace(&cfg.scylla_keyspace, false)
+            .use_keyspace(&cfg.scylla_keyspace, false);
+        if let Some(auth) = &cfg.scylla_auth {
+            builder = builder.user(&auth.username, auth.password.expose());
+        }
+        let session = builder
             .build()
             .await
             .with_context(|| format!("cannot connect to ScyllaDB at {:?}", cfg.scylla_nodes))?;

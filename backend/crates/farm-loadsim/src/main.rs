@@ -28,6 +28,9 @@ async fn main() -> Result<()> {
     let host: String = var("MQTT_HOST", "127.0.0.1".to_owned());
     let port: u16 = var("MQTT_PORT", 1883);
     let out: String = var("SIM_DEVICES_FILE", "sim-devices.csv".to_owned());
+    // Optional broker account, for load tests against staging.
+    let mqtt_user = env::var("MQTT_USERNAME").ok().filter(|v| !v.is_empty());
+    let mqtt_pass = env::var("MQTT_PASSWORD").unwrap_or_default();
 
     let farm_id = Uuid::new_v4();
     let devices: Vec<(Uuid, Uuid)> = (0..fields)
@@ -43,6 +46,9 @@ async fn main() -> Result<()> {
 
     let mut opts = MqttOptions::new(format!("loadsim-{}", Uuid::new_v4()), host, port);
     opts.set_keep_alive(Duration::from_secs(30));
+    if let Some(user) = mqtt_user {
+        opts.set_credentials(user, mqtt_pass);
+    }
     let (client, mut events) = AsyncClient::new(opts, 10_000);
     tokio::spawn(async move { while events.poll().await.is_ok() {} });
 

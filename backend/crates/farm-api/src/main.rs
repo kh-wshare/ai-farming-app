@@ -13,14 +13,14 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use farm_common::{Config, Store, telemetry};
+use farm_common::{Config, Store, Uses, telemetry};
 use serde::Deserialize;
 use tower_http::{compression::CompressionLayer, cors::CorsLayer, trace::TraceLayer};
 use uuid::Uuid;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cfg = Config::from_env()?;
+    let cfg = Config::from_env(Uses::default())?;
     telemetry::init("farm-api", cfg.metrics_addr)?;
     let store = Store::connect(&cfg).await?;
 

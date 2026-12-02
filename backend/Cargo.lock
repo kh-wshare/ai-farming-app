@@ -513,6 +513,7 @@ name = "farm-common"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-nats",
  "chrono",
  "metrics",
  "metrics-exporter-prometheus",
