@@ -107,3 +107,102 @@ impl IntoResponse for ApiError {
             .into_response()
     }
 }
+
+/// Route tests against a live ScyllaDB with the schema applied; ignored by a plain `cargo test`.
+/// Run them with `make it`.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use farm_common::db::DecisionRecord;
+    use http_body_util::BodyExt;
+    use scylla::client::session_builder::SessionBuilder;
+    use serde_json::Value;
+    use tower::ServiceExt;
+
+    fn config() -> Config {
+        Config::from_lookup(Uses::default(), |key| match key {
+            "DB_TIMEOUT_MS" => std::env::var(key).ok().or_else(|| Some("5000".into())),
+            _ => std::env::var(key).ok(),
+        })
+        .expect("test config")
+    }
+
+    async fn get(app: &Router, uri: &str) -> (StatusCode, Value) {
+        let res = app
+            .clone()
+            .oneshot(Request::get(uri).body(Body::empty()).expect("request"))
+            .await
+            .expect("response");
+        let status = res.status();
+        let bytes = res.into_body().collect().await.expect("body").to_bytes();
+        let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, json)
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ScyllaDB with the schema applied: run `make it`"]
+    async fn serves_field_state_and_feed() {
+        let cfg = config();
+        let store = Store::connect(&cfg).await.expect("connect");
+        let raw = SessionBuilder::new()
+            .known_nodes(&cfg.scylla_nodes)
+            .use_keyspace(&cfg.scylla_keyspace, false)
+            .build()
+            .await
+            .expect("raw session");
+        let (field_id, farmer_id) = (Uuid::new_v4(), Uuid::new_v4());
+        raw.query_unpaged(
+            "INSERT INTO field_state (field_id, farmer_id, crop, stage, soil_moisture) \
+             VALUES (?, ?, 'rice', 'heading', 30.0)",
+            (field_id, farmer_id),
+        )
+        .await
+        .expect("insert field_state");
+        let decision_id = store
+            .record_decision(
+                &DecisionRecord {
+                    field_id,
+                    farmer_id: Some(farmer_id),
+                    kind: "wait",
+                    inputs_json: "{}".into(),
+                    output_json: "{}".into(),
+                    confidence: 0.8,
+                    model_version: "it-1",
+                    guard_result: "advise",
+                    title: "No watering needed".into(),
+                    reason: "Rain expected".into(),
+                    soil_moisture: Some(30.0),
+                },
+                chrono::Utc::now(),
+            )
+            .await
+            .expect("record_decision");
+        let app = router(store);
+
+        let (status, body) = get(&app, &format!("/v1/fields/{field_id}/state")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["field_id"], field_id.to_string());
+        assert_eq!(body["crop"], "rice");
+        assert_eq!(body["last_decision"], "wait");
+
+        let (status, body) = get(&app, &format!("/v1/feed?farmer_id={farmer_id}")).await;
+        assert_eq!(status, StatusCode::OK);
+        let items = body["items"].as_array().expect("items");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["decision_id"], decision_id.to_string());
+        assert_eq!(items[0]["title"], "No watering needed");
+        assert_eq!(items[0]["status"], "new");
+
+        let (status, body) = get(&app, &format!("/v1/fields/{}/state", Uuid::new_v4())).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error"]["code"], "not_found");
+
+        let (status, _) = get(&app, "/v1/fields/not-a-uuid/state").await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, _) = get(&app, "/health").await;
+        assert_eq!(status, StatusCode::OK);
+    }
+}
