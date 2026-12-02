@@ -529,7 +529,7 @@ Sensor data per day = rows/s × 86,400 × 100 B
 | production | Live | 3+ nodes, RF 3 |
 
 - Services ship as containers; deployed with Helm on Kubernetes (or systemd on VMs if simpler for the team).
-- Config via environment variables with typed parsing at startup; startup fails fast on missing config.
+- Config via environment variables with typed parsing at startup; startup fails fast on missing config. Secrets are delivered by the secret manager as files (`*_FILE`). See [config-and-secrets.md](config-and-secrets.md).
 - Schema changes via versioned `.cql` migrations applied by a migration job before rollout; only additive changes in a single release.
 - Zero-downtime deploys: rolling updates for stateless services; engine workers drain their fields before stopping.
 

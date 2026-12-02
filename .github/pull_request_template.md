@@ -16,5 +16,5 @@ Requirements:
 - [ ] CI is green (fmt, clippy, tests, lint, type check, build)
 - [ ] Hot-path queries are single-partition and prepared; no `ALLOW FILTERING`
 - [ ] New schema change has its own `schema/V0xx__*.cql` migration, additive only
-- [ ] No secrets in code, config or logs
+- [ ] No secrets in code, config or logs; new env vars added to `.env.example` and `docs/config-and-secrets.md`
 - [ ] Docs updated if behaviour or an API changed

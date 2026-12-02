@@ -24,6 +24,10 @@ Scopes: `common`, `ingest`, `engine`, `models`, `api`, `notify`, `loadsim`, `sch
 
 Use the template. Keep PRs small (under ~400 changed lines where possible). Link the Trello card and move it to **In progress** when you open the PR, **Done** when it merges and meets `docs/definition-of-done.md`.
 
+## Config and secrets
+
+New settings are environment variables parsed in `farm_common::Config`, and secrets are typed `Secret`. Never commit a real value: see [docs/config-and-secrets.md](docs/config-and-secrets.md).
+
 ## Code style
 
 - Rust: `cargo fmt`, `cargo clippy -- -D warnings`. No `unwrap()` outside tests. Errors with `anyhow` in binaries, `thiserror` in libraries.

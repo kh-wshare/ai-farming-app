@@ -1,8 +1,14 @@
 # Shortcuts for local development. Run `make help` to list them.
+
+# Load .env (copied from .env.example) into every target, if present.
+ifneq (,$(wildcard .env))
+include .env
+export
+endif
 .PHONY: help up down schema seed ingest engine api loadsim web mobile test lint
 
 help: ## List commands
-	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-10s %s\n", $$1, $$2}'
+	@grep -hE '^[a-z-]+:.*##' $(firstword $(MAKEFILE_LIST)) | awk -F':.*## ' '{printf "  %-10s %s\n", $$1, $$2}'
 
 up: ## Start ScyllaDB, MQTT, NATS, Prometheus, Grafana
 	docker compose up -d

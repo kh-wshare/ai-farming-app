@@ -8,7 +8,8 @@ One AI decision loop per field, running concurrently in Rust, with ScyllaDB as s
 | Technical spec | [docs/technical-spec.md](docs/technical-spec.md) |
 | UX/UI design (HeroUI v3) | [design canvas](https://claude.ai/artifact/S2kJD9tKVxsqwvqhmQ3uqU) |
 | Tasks | [Trello board](https://trello.com/b/cudDOvH6/ai-farming-app) |
-| Definition of Done | [docs/definition-of-done.md](docs/definition-of-done.md) |
+| Definition of Done | [docs/definition-of-done.md](docs/definition-of-done.md) · [CONTRIBUTING.md](CONTRIBUTING.md) |
+| Config and secrets | [docs/config-and-secrets.md](docs/config-and-secrets.md) |
 
 ## Repository layout
 
@@ -36,7 +37,7 @@ Rust (stable, 1.88+), Node 22, Docker with Compose. For the mobile app: the Expo
 ## Run it locally
 
 ```bash
-cp .env.example .env
+cp .env.example .env   # make loads it; see docs/config-and-secrets.md
 make up        # ScyllaDB, MQTT, NATS, Prometheus, Grafana
 make schema    # keyspace + tables
 make seed      # demo farmer, farm, 3 fields, 1 sensor

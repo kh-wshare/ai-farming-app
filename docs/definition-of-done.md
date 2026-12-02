@@ -8,7 +8,7 @@ A Trello card moves to **Done** only when all of these are true.
 2. CI is green: Rust fmt + clippy + tests + audit, web lint + build, mobile lint + type check + bundle.
 3. Acceptance criteria on the Trello card are met ("Done when…").
 4. Requirement IDs (FR / NFR / UC) the card covers are named in the PR.
-5. No secrets in the repository, config files or logs.
+5. No secrets in the repository, config files or logs. New config values are in `.env.example` and `docs/config-and-secrets.md`; new secrets are typed `Secret` and exist in the staging and production secret stores.
 
 ## Backend
 
