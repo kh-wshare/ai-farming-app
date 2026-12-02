@@ -14,6 +14,7 @@ import {
 } from "react";
 
 import { api, type Session, setAccessToken } from "./api";
+import { offline } from "./offline";
 import { storage } from "./storage";
 
 const STORAGE_KEY = "auth.session";
@@ -57,6 +58,8 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
         setSession(next);
       },
       signOut: async () => {
+        // The saved feed and queued answers are this farmer's data: don't leave them on the phone.
+        if (session) await offline.clear(session.user.user_id);
         setAccessToken(null);
         await storage.remove(STORAGE_KEY);
         setSession(null);

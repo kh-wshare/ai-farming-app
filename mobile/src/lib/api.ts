@@ -30,6 +30,37 @@ export type Session = {
 
 export type FeedbackAction = "accept" | "reject" | "snooze";
 
+/** Where an assistant answer came from (FR-14): a reading, a forecast or a decision. */
+export type AnswerSource =
+  | { kind: "sensor"; name: string; at: string }
+  | { kind: "forecast"; at: string }
+  | { kind: "advice"; at: string; decision_id: string };
+
+export type AssistantReply = {
+  text: string;
+  sources: AnswerSource[];
+  /** The answer suggests an action the assistant can't take itself. */
+  advice_only?: boolean;
+};
+
+/** `GET /v1/fields/{field_id}/state` (farm_common::FieldState). */
+export type FieldState = {
+  field_id: string;
+  farmer_id: string | null;
+  crop: string;
+  stage: string;
+  grid_cell: string;
+  soil_moisture: number | null;
+  last_reading_at: string | null;
+  last_decision: string | null;
+  automation_enabled: boolean;
+  /** Confidence (0–1) that automatic watering needs (FR-11). */
+  auto_threshold: number;
+  max_litres_day: number;
+  /** Target band for the current stage, e.g. `moisture_low`, `moisture_high` (percent). */
+  thresholds: Record<string, number>;
+};
+
 /** An answer from farm-api with an error body (`{"error": {"code", "message"}}`). */
 export class ApiError extends Error {
   constructor(
@@ -60,15 +91,27 @@ export function setAccessToken(token: string | null): void {
   accessToken = token;
 }
 
-async function request<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
+/** A fresh Idempotency-Key. Keep it with a queued action so every retry sends the same one. */
+export function newIdempotencyKey(): string {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+}
+
+/** True when the request never reached farm-api (no signal, server down), as opposed to an answer. */
+export function isNetworkError(error: unknown): boolean {
+  return error instanceof TypeError;
+}
+
+async function request<T>(
+  method: "GET" | "POST" | "PATCH",
+  path: string,
+  body?: unknown,
+  idempotencyKey?: string
+): Promise<T> {
   const headers: Record<string, string> = { Accept: "application/json" };
   if (body !== undefined) headers["Content-Type"] = "application/json";
   if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
   // API convention: every POST carries an Idempotency-Key, so the server can drop duplicates.
-  if (method === "POST") {
-    headers["Idempotency-Key"] =
-      `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
-  }
+  if (method === "POST") headers["Idempotency-Key"] = idempotencyKey ?? newIdempotencyKey();
 
   const res = await fetch(`${BASE}${path}`, {
     method,
@@ -119,6 +162,28 @@ export const api = {
       `/v1/feed?farmer_id=${encodeURIComponent(farmerId)}&limit=${limit}`
     ),
 
-  feedback: (decisionId: string, action: FeedbackAction) =>
-    request<void>("POST", `/v1/decisions/${encodeURIComponent(decisionId)}/feedback`, { action }),
+  fieldState: (fieldId: string) =>
+    request<FieldState>("GET", `/v1/fields/${encodeURIComponent(fieldId)}/state`),
+
+  /** FR-10. Not served by farm-api yet: until it is, answers fail and Home says so. */
+  feedback: (
+    decisionId: string,
+    action: FeedbackAction,
+    opts: { note?: string; idempotencyKey?: string } = {}
+  ) =>
+    request<void>(
+      "POST",
+      `/v1/decisions/${encodeURIComponent(decisionId)}/feedback`,
+      { action, ...(opts.note ? { note: opts.note } : {}) },
+      opts.idempotencyKey
+    ),
+
+  /** FR-14. TODO: the spec streams the answer as Server-Sent Events; farm-api has no route yet. */
+  ask: (message: string) => request<AssistantReply>("POST", "/v1/assistant/messages", { message }),
+
+  /** Automation opt-in (FR-11). TODO: farm-api has no PATCH /v1/fields/{id} yet. */
+  setAutomation: (fieldId: string, enabled: boolean) =>
+    request<void>("PATCH", `/v1/fields/${encodeURIComponent(fieldId)}`, {
+      automation_enabled: enabled,
+    }),
 };

@@ -6,6 +6,7 @@ import { type JSX, useEffect } from "react";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 
 import { AuthProvider, useAuth } from "@/lib/auth";
+import { FeedProvider } from "@/lib/feed";
 import { I18nProvider } from "@/lib/i18n";
 
 import "../global.css";
@@ -26,6 +27,7 @@ function RootStack(): JSX.Element | null {
     <Stack screenOptions={{ headerShown: false }}>
       <Stack.Protected guard={session !== null}>
         <Stack.Screen name="(tabs)" />
+        <Stack.Screen name="advice/[id]" />
       </Stack.Protected>
       <Stack.Protected guard={session === null}>
         <Stack.Screen name="sign-in" />
@@ -40,7 +42,9 @@ export default function RootLayout(): JSX.Element {
       <HeroUINativeProvider>
         <I18nProvider>
           <AuthProvider>
-            <RootStack />
+            <FeedProvider>
+              <RootStack />
+            </FeedProvider>
           </AuthProvider>
         </I18nProvider>
         <StatusBar style="auto" />

@@ -31,7 +31,15 @@
         }
       ],
       "expo-status-bar",
-      "expo-secure-store"
+      "expo-secure-store",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Choose a photo of a leaf so the app can check it for pests and disease.",
+          "cameraPermission": "Take a photo of a leaf so the app can check it for pests and disease.",
+          "microphonePermission": false
+        }
+      ]
     ],
     "experiments": {
       "typedRoutes": true,

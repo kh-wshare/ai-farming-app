@@ -2,14 +2,15 @@ import { Card, Separator, Typography } from "heroui-native";
 import { Fragment, type JSX } from "react";
 import { Pressable, View } from "react-native";
 
+import { ProgressBar } from "@/components/progress-bar";
 import { useI18n } from "@/lib/i18n";
 import { type FieldSummary, type MoistureTone, moistureTone } from "@/lib/sample-data";
 
 // Full class names (not built from strings) so Uniwind finds them when it scans the source.
-const TONE: Record<MoistureTone, { text: string; bar: string }> = {
-  danger: { text: "text-danger-soft-foreground", bar: "bg-danger" },
-  warning: { text: "text-warning-soft-foreground", bar: "bg-warning" },
-  success: { text: "text-success-soft-foreground", bar: "bg-success" },
+export const MOISTURE_TEXT: Record<MoistureTone, string> = {
+  danger: "text-danger-soft-foreground",
+  warning: "text-warning-soft-foreground",
+  success: "text-success-soft-foreground",
 };
 
 type Props = {
@@ -25,7 +26,7 @@ export function FieldsCard({ fields, onOpen }: Props): JSX.Element {
     <Card>
       <Card.Body>
         {fields.map((field, i) => {
-          const tone = TONE[moistureTone(field)];
+          const tone = moistureTone(field);
           const pct = Math.max(0, Math.min(100, field.soil_moisture_pct));
           return (
             <Fragment key={field.field_id}>
@@ -40,16 +41,11 @@ export function FieldsCard({ fields, onOpen }: Props): JSX.Element {
                   <Typography type="h6" className="flex-1" truncate>
                     {field.name}
                   </Typography>
-                  <Typography weight="semibold" className={tone.text}>
+                  <Typography weight="semibold" className={MOISTURE_TEXT[tone]}>
                     {`${pct}%`}
                   </Typography>
                 </View>
-                <View className="h-2 overflow-hidden rounded-full bg-default">
-                  <View
-                    className={`h-full rounded-full ${tone.bar}`}
-                    style={{ width: `${pct}%` }}
-                  />
-                </View>
+                <ProgressBar value={pct} tone={tone} />
                 <Typography.Paragraph type="body-sm" color="muted">
                   {`${field.crop} · ${field.stage} · ${field.area_ha.toLocaleString(locale)} ha`}
                 </Typography.Paragraph>

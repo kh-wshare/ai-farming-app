@@ -1,7 +1,8 @@
 // Screen 2 · Home: weather, today's advice, fields (design canvas; FR-09, FR-17 offline).
+// The feed and its offline copy come from FeedProvider (lib/feed.tsx).
 import { useRouter } from "expo-router";
-import { Card, Chip, Skeleton, Typography, useToast } from "heroui-native";
-import { type JSX, useEffect, useState } from "react";
+import { Card, Chip, Skeleton, Typography } from "heroui-native";
+import { type JSX, useState } from "react";
 import { Alert, RefreshControl, ScrollView, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 
@@ -11,87 +12,29 @@ import { HomeHeader } from "@/components/home/home-header";
 import { WeatherCard } from "@/components/home/weather-card";
 import { OfflineBanner } from "@/components/offline-banner";
 import { TextLink } from "@/components/text-link";
-import { api, DEMO_FARMER_ID, type FeedbackAction, type FeedItem } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
+import { useFeed } from "@/lib/feed";
 import { useI18n } from "@/lib/i18n";
-import { SAMPLE_FIELDS, SAMPLE_WEATHER, sampleAdvice } from "@/lib/sample-data";
-
-type Feed =
-  | { state: "loading" }
-  | { state: "live"; items: FeedItem[] }
-  | { state: "offline"; items: FeedItem[] };
-
-/** The farmer's feed, or the sample advice when farm-api can't be reached. */
-async function fetchFeed(farmerId: string): Promise<Feed> {
-  try {
-    const { items } = await api.feed(farmerId, 10);
-    return { state: "live", items };
-  } catch {
-    return { state: "offline", items: [sampleAdvice()] };
-  }
-}
+import { adviceHref, fieldHref } from "@/lib/routes";
+import { SAMPLE_FIELDS, SAMPLE_WEATHER } from "@/lib/sample-data";
+import { useAnswer } from "@/lib/use-answer";
 
 export default function HomeTab(): JSX.Element {
   const router = useRouter();
-  const { toast } = useToast();
   const { t } = useI18n();
   const { session, signOut } = useAuth();
-  const [feed, setFeed] = useState<Feed>({ state: "loading" });
+  const feed = useFeed();
+  const { busy, send } = useAnswer();
   const [refreshing, setRefreshing] = useState(false);
-  const [sending, setSending] = useState(false);
-
-  const farmerId = session?.user.user_id ?? DEMO_FARMER_ID;
-
-  useEffect(() => {
-    let current = true;
-    void fetchFeed(farmerId).then((next) => {
-      if (current) setFeed(next);
-    });
-    return () => {
-      current = false;
-    };
-  }, [farmerId]);
 
   async function refresh(): Promise<void> {
     setRefreshing(true);
-    setFeed(await fetchFeed(farmerId));
+    await feed.refresh();
     setRefreshing(false);
   }
 
-  const items = feed.state === "loading" ? [] : feed.items;
-  const pending = items.filter((i) => i.status === "new");
+  const pending = feed.items.filter((i) => i.status === "new");
   const advice = pending[0];
-
-  async function answer(item: FeedItem, action: FeedbackAction): Promise<void> {
-    if (item.decision_id === "") {
-      toast.show({ label: t("home.sampleTitle"), description: t("home.sampleBody") });
-      return;
-    }
-    setSending(true);
-    try {
-      await api.feedback(item.decision_id, action);
-      const status =
-        action === "accept" ? "accepted" : action === "snooze" ? "snoozed" : "rejected";
-      setFeed((f) =>
-        f.state === "loading"
-          ? f
-          : {
-              ...f,
-              items: f.items.map((i) =>
-                i.decision_id === item.decision_id ? { ...i, status } : i
-              ),
-            }
-      );
-      toast.show({
-        variant: "success",
-        label: action === "accept" ? t("home.startedTitle") : t("home.snoozedTitle"),
-      });
-    } catch {
-      toast.show({ variant: "danger", label: t("home.sendFailed") });
-    } finally {
-      setSending(false);
-    }
-  }
 
   function confirmSignOut(): void {
     Alert.alert(t("home.signOutTitle"), undefined, [
@@ -113,7 +56,7 @@ export default function HomeTab(): JSX.Element {
           onAccount={confirmSignOut}
         />
 
-        {feed.state === "offline" && <OfflineBanner />}
+        {feed.state === "offline" && <OfflineBanner savedAt={feed.savedAt} />}
 
         <WeatherCard weather={SAMPLE_WEATHER} />
 
@@ -139,10 +82,10 @@ export default function HomeTab(): JSX.Element {
           ) : advice ? (
             <AdviceCard
               advice={advice}
-              busy={sending}
-              onStart={() => void answer(advice, "accept")}
-              onLater={() => void answer(advice, "snooze")}
-              onDetails={() => toast.show({ label: t("home.detailsSoon") })}
+              busy={busy}
+              onStart={() => void send(advice, "accept")}
+              onLater={() => void send(advice, "snooze")}
+              onDetails={() => router.push(adviceHref(advice))}
             />
           ) : (
             <Card>
@@ -158,7 +101,7 @@ export default function HomeTab(): JSX.Element {
             <Typography.Heading type="h5">{t("home.yourFields")}</Typography.Heading>
             <TextLink onPress={() => router.push("/fields")}>{t("home.seeAll")}</TextLink>
           </View>
-          <FieldsCard fields={SAMPLE_FIELDS} onOpen={() => router.push("/fields")} />
+          <FieldsCard fields={SAMPLE_FIELDS} onOpen={(id) => router.push(fieldHref(id))} />
         </View>
       </ScrollView>
     </SafeAreaView>
