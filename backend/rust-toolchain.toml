@@ -1,0 +1,5 @@
+# Stable only. .cargo/audit.toml relies on this: the curve25519-dalek AVX-512 code it
+# ignores is compiled only on nightly.
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]
