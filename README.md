@@ -24,8 +24,8 @@ backend/                 Rust workspace (tokio, axum, scylla driver)
   crates/farm-loadsim    synthetic sensor traffic for load tests
 web/                     Agronomist dashboard: React 19, Vite, Tailwind v4, HeroUI v3
 mobile/                  Farmer app: React Native (Expo), HeroUI Native, Uniwind
-schema/                  CQL keyspace + versioned migrations
-scripts/                 migrate.sh, seed.sh, seed.cql
+schema/                  versioned CQL migrations (V###__name.cql), applied by farm-migrate
+scripts/                 seed.sh, seed.cql, loadtest.sh
 deploy/                  Prometheus, Grafana, Mosquitto config
 docs/                    requirements, technical spec, Definition of Done
 ```
@@ -39,7 +39,7 @@ Rust (stable, 1.88+), Node 22, Docker with Compose. For the mobile app: the Expo
 ```bash
 cp .env.example .env   # make loads it; see docs/config-and-secrets.md
 make up        # ScyllaDB, MQTT, NATS, Prometheus, Grafana
-make schema    # keyspace + tables
+make schema    # keyspace + tables (farm-migrate; `make schema-status` to inspect)
 make seed      # demo farmer, farm, 3 fields, 1 sensor
 
 # each in its own terminal
@@ -69,7 +69,7 @@ CI (`.github/workflows/ci.yml`) runs these jobs in parallel on every PR and ever
 | --- | --- | --- |
 | Backend · fmt, clippy, unit tests | `cargo fmt --check`, clippy with warnings denied, `cargo test` | `make test` |
 | Backend · security audit | `cargo audit` | `cargo audit` in `backend/` |
-| Backend · integration tests | Store and API tests against ScyllaDB with `schema/` applied | `make up schema it` |
+| Backend · integration tests | farm-migrate applies `schema/`; store, API and migration-runner tests against ScyllaDB | `make up schema it` |
 | Backend · load test | loadsim → ingest → engine for 60 s with pass/fail gates | `make up schema loadtest` |
 | Web, Mobile | lint, type check, build or bundle | `make test` |
 
@@ -89,4 +89,4 @@ This is the Phase 1 scaffold. What works and what's next:
 | Web | HeroUI v3 dashboard shell with summary and review queue (sample data) | Live review queue, outbreaks, device health |
 | Mobile | Expo + HeroUI Native, 5 tabs. Sign in (phone + SMS code, language picker: English, Khmer draft) and Home (weather, today's advice, fields) built from the design; demo sign-in until the auth API exists | Auth API (FR-01), weather and field-list API, remaining screens |
 
-Unit tests cover the safety guard, scheduler, baseline model, payload parsing and helpers. Integration tests run the store's queries and the API routes against ScyllaDB with the real schema, and the CI load test runs ingest and the engine end to end.
+Unit tests cover the safety guard, scheduler, baseline model, payload parsing, helpers and a lint of every `schema/` migration. Integration tests run the store's queries and the API routes against ScyllaDB with the real schema, and the CI load test runs ingest and the engine end to end.

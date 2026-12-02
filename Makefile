@@ -5,7 +5,7 @@ ifneq (,$(wildcard .env))
 include .env
 export
 endif
-.PHONY: help up down schema seed ingest engine api loadsim web mobile test it loadtest lint
+.PHONY: help up down schema schema-status seed ingest engine api loadsim web mobile test it loadtest lint
 
 help: ## List commands
 	@grep -hE '^[a-z-]+:.*##' $(firstword $(MAKEFILE_LIST)) | awk -F':.*## ' '{printf "  %-10s %s\n", $$1, $$2}'
@@ -17,8 +17,11 @@ up: ## Start ScyllaDB, MQTT, NATS, Prometheus, Grafana
 down: ## Stop containers (data kept in the scylla-data volume)
 	docker compose down
 
-schema: ## Create keyspace and apply migrations
-	scripts/migrate.sh local
+schema: ## Create keyspace and apply schema/ migrations (farm-migrate)
+	cd backend && cargo run -q -p farm-migrate
+
+schema-status: ## Show which schema/ migrations are applied
+	cd backend && cargo run -q -p farm-migrate -- status
 
 seed: ## Load sample farm, fields and devices
 	scripts/seed.sh

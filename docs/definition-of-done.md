@@ -13,7 +13,7 @@ A Trello card moves to **Done** only when all of these are true.
 ## Backend
 
 6. Hot-path queries name a full partition key, are prepared at startup, and use the consistency level in tech spec §5.
-7. Schema changes ship as a new `schema/V0xx__name.cql` file; only additive changes in one release.
+7. Schema changes ship as a new `schema/V0xx__name.cql` file (see `schema/README.md`); only additive changes in one release. A merged migration is never edited: farm-migrate refuses a changed file.
 8. New metrics are exposed on `/metrics` and, when user-facing, have a Grafana panel.
 9. Anything that can act on a device passes through the safety guard (NFR-13) and has a test for the block case.
 

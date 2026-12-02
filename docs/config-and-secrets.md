@@ -32,7 +32,8 @@ Locally: `cp .env.example .env`. The `make` targets load `.env` automatically.
 | `APP_ENV` | all | `local` | `staging` or `production` |
 | `SCYLLA_NODES` | all | `127.0.0.1:9042` | Required. Comma-separated contact points |
 | `SCYLLA_KEYSPACE` | all | `farm` | `farm` |
-| `SCYLLA_USERNAME` | all | none | Required. One role per service |
+| `SCYLLA_REPLICATION` | migrate | `datacenter1:1` | Required. `dc:factor[,dc:factor]`, e.g. `dc1:3`. Used only to create a new keyspace |
+| `SCYLLA_USERNAME` | all | none | Required. One role per service; farm-migrate's role may change the schema, the services' roles may not |
 | `SCYLLA_PASSWORD_FILE` 🔒 | all | none | Required |
 | `DB_TIMEOUT_MS`, `DB_MAX_IN_FLIGHT` | all | `200`, `256` | Tune per load test |
 | `MQTT_HOST`, `MQTT_PORT` | ingest, loadsim | `127.0.0.1`, `1883` | Host required |

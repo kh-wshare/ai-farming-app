@@ -19,6 +19,7 @@ tracing-subscriber.workspace = true
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
 scylla.workspace = true
+sha2.workspace = true
 async-nats.workspace = true
 
 [lints]
