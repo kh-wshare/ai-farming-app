@@ -1,55 +1,618 @@
-//! Typed configuration. Every service fails fast at startup if a value is malformed.
+//! Typed configuration, read from environment variables once at startup.
+//!
+//! * Every service calls [`Config::from_env`] first. A bad or missing value stops the service
+//!   with one error that lists *every* problem, before it touches a database or broker.
+//! * `APP_ENV` picks the rules. `local` (the default) fills in the docker-compose addresses and
+//!   runs without credentials. `staging` and `production` have no address defaults and require
+//!   credentials for ScyllaDB and for each broker the service declares in [`Uses`], so a service
+//!   is never handed a secret it does not need.
+//! * A secret is read from `NAME` or, outside local, preferably from `NAME_FILE`: a path to a file
+//!   holding the value, which is how the secret manager delivers it. Secrets are wrapped in
+//!   [`Secret`], whose `Debug` output is redacted, so logging a `Config` never leaks one.
+//!
+//! The full variable list and the secret-manager setup are in `docs/config-and-secrets.md`.
 
-use std::{env, net::SocketAddr, time::Duration};
+use std::{
+    fmt,
+    net::{Ipv4Addr, SocketAddr},
+    path::PathBuf,
+    str::FromStr,
+    time::Duration,
+};
 
-use anyhow::{Context, Result};
+use anyhow::{Result, bail};
+
+/// Deployment environment (tech spec §11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppEnv {
+    Local,
+    Staging,
+    Production,
+}
+
+impl AppEnv {
+    pub fn is_local(self) -> bool {
+        self == Self::Local
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Staging => "staging",
+            Self::Production => "production",
+        }
+    }
+}
+
+impl fmt::Display for AppEnv {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AppEnv {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "local" => Ok(Self::Local),
+            "staging" => Ok(Self::Staging),
+            "production" => Ok(Self::Production),
+            other => Err(format!(
+                "expected local, staging or production, got {other:?}"
+            )),
+        }
+    }
+}
+
+/// A secret value. `Debug` prints `[redacted]`; call [`Secret::expose`] only where the value is
+/// handed to a client library, never to format it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+/// The brokers a service talks to, besides ScyllaDB (which every service uses). Outside local,
+/// a broker's address and credentials are required only when the service uses it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Uses {
+    pub mqtt: bool,
+    pub nats: bool,
+}
+
+/// Username and password for ScyllaDB or the MQTT broker.
+#[derive(Debug, Clone)]
+pub struct Credentials {
+    pub username: String,
+    pub password: Secret,
+}
 
 #[derive(Debug, Clone)]
 pub struct Config {
+    pub app_env: AppEnv,
     /// Comma-separated ScyllaDB contact points, e.g. `127.0.0.1:9042`.
     pub scylla_nodes: Vec<String>,
     pub scylla_keyspace: String,
+    /// `SCYLLA_USERNAME` + `SCYLLA_PASSWORD`. Required outside local.
+    pub scylla_auth: Option<Credentials>,
     /// Per-request timeout for database queries.
     pub db_timeout: Duration,
     /// Maximum in-flight DB queries per worker (back-pressure, tech spec §3.4).
     pub db_max_in_flight: usize,
     pub mqtt_host: String,
     pub mqtt_port: u16,
+    /// `MQTT_USERNAME` + `MQTT_PASSWORD`: the service's own broker account. Required outside
+    /// local when [`Uses::mqtt`].
+    pub mqtt_auth: Option<Credentials>,
     pub nats_url: String,
+    /// NATS `.creds` file (user JWT + NKey seed). Required outside local when [`Uses::nats`].
+    pub nats_creds_file: Option<PathBuf>,
     pub http_addr: SocketAddr,
     pub metrics_addr: SocketAddr,
 }
 
 impl Config {
+    pub fn from_env(uses: Uses) -> Result<Self> {
+        Self::from_lookup(uses, env_lookup)
+    }
+
+    /// Same as [`Config::from_env`], reading variables through `lookup` (used by tests).
+    pub fn from_lookup(uses: Uses, lookup: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let mut r = Reader::new(&lookup);
+        let remote = !r.env.is_local();
+
+        let scylla_nodes: Vec<String> = r
+            .address("SCYLLA_NODES", "127.0.0.1:9042")
+            .split(',')
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let scylla_keyspace = r.get("SCYLLA_KEYSPACE").unwrap_or_else(|| "farm".into());
+        let scylla_auth = r.credentials("SCYLLA", "ScyllaDB");
+        let db_timeout = Duration::from_millis(r.parse("DB_TIMEOUT_MS", 200));
+        let db_max_in_flight = r.parse("DB_MAX_IN_FLIGHT", 256);
+
+        r.strict = remote && uses.mqtt;
+        let mqtt_host = r.address("MQTT_HOST", "127.0.0.1");
+        let mqtt_port = r.parse("MQTT_PORT", 1883);
+        let mqtt_auth = r.credentials("MQTT", "MQTT broker");
+
+        r.strict = remote && uses.nats;
+        let nats_url = r.address("NATS_URL", "nats://127.0.0.1:4222");
+        let nats_creds_file = r.nats_creds_file();
+        r.strict = remote;
+
+        let cfg = Self {
+            app_env: r.env,
+            scylla_nodes,
+            scylla_keyspace,
+            scylla_auth,
+            db_timeout,
+            db_max_in_flight,
+            mqtt_host,
+            mqtt_port,
+            mqtt_auth,
+            nats_url,
+            nats_creds_file,
+            http_addr: r.parse("HTTP_ADDR", any_addr(8080)),
+            metrics_addr: r.parse("METRICS_ADDR", any_addr(9100)),
+        };
+
+        if cfg.scylla_nodes.is_empty() && r.get("SCYLLA_NODES").is_some() {
+            r.fail("SCYLLA_NODES has no contact points".into());
+        }
+        if !is_cql_identifier(&cfg.scylla_keyspace) {
+            r.fail(format!(
+                "SCYLLA_KEYSPACE={:?} is not a valid keyspace name (letters, digits, _; at most 48)",
+                cfg.scylla_keyspace
+            ));
+        }
+        if cfg.db_timeout.is_zero() {
+            r.fail("DB_TIMEOUT_MS must be greater than 0".into());
+        }
+        if cfg.db_max_in_flight == 0 {
+            r.fail("DB_MAX_IN_FLIGHT must be greater than 0".into());
+        }
+
+        r.finish()?;
+        Ok(cfg)
+    }
+}
+
+/// farm-engine's identity in the worker set (tech spec §3.2). Kept apart from [`Config`]
+/// because only the engine needs it.
+#[derive(Debug, Clone)]
+pub struct WorkerConfig {
+    pub worker_id: String,
+    pub workers: Vec<String>,
+}
+
+impl WorkerConfig {
     pub fn from_env() -> Result<Self> {
-        Ok(Self {
-            scylla_nodes: var_or("SCYLLA_NODES", "127.0.0.1:9042")
+        Self::from_lookup(env_lookup)
+    }
+
+    /// Same as [`WorkerConfig::from_env`], reading variables through `lookup`.
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let mut r = Reader::new(&lookup);
+        // Outside local a default id is dangerous: every pod would call itself engine-0 and
+        // run every field's loop.
+        let worker_id = r.address("WORKER_ID", "engine-0");
+        let workers: Vec<String> = match r.get("WORKERS") {
+            Some(list) => list
                 .split(',')
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
                 .collect(),
-            scylla_keyspace: var_or("SCYLLA_KEYSPACE", "farm"),
-            db_timeout: Duration::from_millis(parse("DB_TIMEOUT_MS", "200")?),
-            db_max_in_flight: parse("DB_MAX_IN_FLIGHT", "256")?,
-            mqtt_host: var_or("MQTT_HOST", "127.0.0.1"),
-            mqtt_port: parse("MQTT_PORT", "1883")?,
-            nats_url: var_or("NATS_URL", "nats://127.0.0.1:4222"),
-            http_addr: parse("HTTP_ADDR", "0.0.0.0:8080")?,
-            metrics_addr: parse("METRICS_ADDR", "0.0.0.0:9100")?,
-        })
+            None => vec![worker_id.clone()],
+        };
+        if !worker_id.is_empty() && !workers.contains(&worker_id) {
+            r.fail(format!(
+                "WORKERS must include this worker's WORKER_ID {worker_id:?}"
+            ));
+        }
+        r.finish()?;
+        Ok(Self { worker_id, workers })
     }
 }
 
-fn var_or(key: &str, default: &str) -> String {
-    env::var(key).unwrap_or_else(|_| default.to_owned())
+fn env_lookup(key: &str) -> Option<String> {
+    std::env::var(key).ok()
 }
 
-fn parse<T>(key: &str, default: &str) -> Result<T>
-where
-    T: std::str::FromStr,
-    T::Err: std::error::Error + Send + Sync + 'static,
-{
-    var_or(key, default)
-        .parse()
-        .with_context(|| format!("invalid value for {key}"))
+fn any_addr(port: u16) -> SocketAddr {
+    SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))
+}
+
+fn is_cql_identifier(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && s.len() <= 48
+}
+
+/// Reads variables and collects every problem, so one failed start shows all of them.
+struct Reader<'a> {
+    lookup: &'a dyn Fn(&str) -> Option<String>,
+    env: AppEnv,
+    /// Missing addresses and credentials are errors (outside local, for what the service uses).
+    strict: bool,
+    errors: Vec<String>,
+}
+
+impl<'a> Reader<'a> {
+    fn new(lookup: &'a dyn Fn(&str) -> Option<String>) -> Self {
+        let mut r = Self {
+            lookup,
+            env: AppEnv::Local,
+            strict: false,
+            errors: Vec::new(),
+        };
+        if let Some(raw) = r.get("APP_ENV") {
+            match raw.parse() {
+                Ok(env) => r.env = env,
+                Err(e) => r.fail(format!("APP_ENV: {e}")),
+            }
+        }
+        r.strict = !r.env.is_local();
+        r
+    }
+
+    fn fail(&mut self, msg: String) {
+        self.errors.push(msg);
+    }
+
+    fn finish(self) -> Result<()> {
+        if self.errors.is_empty() {
+            return Ok(());
+        }
+        bail!(
+            "invalid configuration (APP_ENV={}):\n  - {}\nSee .env.example and docs/config-and-secrets.md.",
+            self.env,
+            self.errors.join("\n  - ")
+        )
+    }
+
+    /// A set, non-blank variable, trimmed.
+    fn get(&self, key: &str) -> Option<String> {
+        (self.lookup)(key)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    }
+
+    /// An address or identity: the local default is used only when not [`Reader::strict`].
+    fn address(&mut self, key: &str, local_default: &str) -> String {
+        match self.get(key) {
+            Some(v) => v,
+            None if !self.strict => local_default.to_owned(),
+            None => {
+                self.fail(format!("{key} is required when APP_ENV={}", self.env));
+                String::new()
+            }
+        }
+    }
+
+    /// A typed, non-secret value with a default valid in every environment.
+    fn parse<T>(&mut self, key: &str, default: T) -> T
+    where
+        T: FromStr,
+        T::Err: fmt::Display,
+    {
+        let Some(raw) = self.get(key) else {
+            return default;
+        };
+        raw.parse().unwrap_or_else(|e| {
+            self.fail(format!("{key}={raw:?} is invalid: {e}"));
+            default
+        })
+    }
+
+    /// A secret from `KEY` or `KEY_FILE`. Error messages never include the value.
+    fn secret(&mut self, key: &str) -> Option<Secret> {
+        let file_key = format!("{key}_FILE");
+        match (self.get(key), self.get(&file_key)) {
+            (Some(_), Some(_)) => {
+                self.fail(format!("set {key} or {file_key}, not both"));
+                None
+            }
+            (Some(v), None) => Some(Secret(v)),
+            (None, Some(path)) => match std::fs::read_to_string(&path) {
+                Ok(s) => {
+                    let v = s.trim_end_matches(['\r', '\n']);
+                    if v.is_empty() {
+                        self.fail(format!("{file_key}: {path} is empty"));
+                        None
+                    } else {
+                        Some(Secret(v.to_owned()))
+                    }
+                }
+                Err(e) => {
+                    self.fail(format!("{file_key}: cannot read {path}: {e}"));
+                    None
+                }
+            },
+            (None, None) => None,
+        }
+    }
+
+    /// `{PREFIX}_USERNAME` + `{PREFIX}_PASSWORD[_FILE]`: both or neither; required when strict.
+    fn credentials(&mut self, prefix: &str, what: &str) -> Option<Credentials> {
+        let user_key = format!("{prefix}_USERNAME");
+        let pass_key = format!("{prefix}_PASSWORD");
+        match (self.get(&user_key), self.secret(&pass_key)) {
+            (Some(username), Some(password)) => Some(Credentials { username, password }),
+            (None, None) if !self.strict => None,
+            (None, None) => {
+                self.fail(format!(
+                    "{what} credentials are required when APP_ENV={}: set {user_key} and {pass_key}_FILE",
+                    self.env
+                ));
+                None
+            }
+            (Some(_), None) => {
+                self.fail(format!(
+                    "{user_key} is set but {pass_key} / {pass_key}_FILE is not"
+                ));
+                None
+            }
+            (None, Some(_)) => {
+                self.fail(format!("{pass_key} is set but {user_key} is not"));
+                None
+            }
+        }
+    }
+
+    fn nats_creds_file(&mut self) -> Option<PathBuf> {
+        match self.get("NATS_CREDS_FILE").map(PathBuf::from) {
+            Some(p) if p.is_file() => Some(p),
+            Some(p) => {
+                self.fail(format!(
+                    "NATS_CREDS_FILE: {} is not a readable file",
+                    p.display()
+                ));
+                None
+            }
+            None if !self.strict => None,
+            None => {
+                self.fail(format!(
+                    "NATS_CREDS_FILE is required when APP_ENV={}",
+                    self.env
+                ));
+                None
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    const ALL: Uses = Uses {
+        mqtt: true,
+        nats: true,
+    };
+
+    fn lookup(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> + use<> {
+        let map: HashMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        move |k| map.get(k).cloned()
+    }
+
+    /// A temp file holding `contents`, removed when dropped.
+    struct TempFile(PathBuf);
+
+    impl TempFile {
+        fn new(contents: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("farm-config-{}", uuid::Uuid::new_v4()));
+            std::fs::write(&path, contents).expect("write temp file");
+            Self(path)
+        }
+
+        fn path(&self) -> &str {
+            self.0.to_str().expect("utf-8 temp path")
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn err(result: Result<Config>) -> String {
+        format!("{:#}", result.expect_err("config should be rejected"))
+    }
+
+    #[test]
+    fn local_runs_on_defaults_without_credentials() {
+        let cfg = Config::from_lookup(ALL, lookup(&[])).expect("defaults are valid");
+        assert_eq!(cfg.app_env, AppEnv::Local);
+        assert_eq!(cfg.scylla_nodes, ["127.0.0.1:9042"]);
+        assert_eq!(cfg.db_timeout, Duration::from_millis(200));
+        assert_eq!(cfg.http_addr, any_addr(8080));
+        assert!(cfg.scylla_auth.is_none() && cfg.mqtt_auth.is_none());
+        assert!(cfg.nats_creds_file.is_none());
+    }
+
+    #[test]
+    fn staging_lists_every_missing_value_at_once() {
+        let msg = err(Config::from_lookup(ALL, lookup(&[("APP_ENV", "staging")])));
+        for key in [
+            "SCYLLA_NODES",
+            "MQTT_HOST",
+            "NATS_URL",
+            "SCYLLA_USERNAME",
+            "MQTT_USERNAME",
+            "NATS_CREDS_FILE",
+        ] {
+            assert!(msg.contains(key), "{key} missing from: {msg}");
+        }
+    }
+
+    #[test]
+    fn production_loads_secrets_from_files() {
+        let scylla_pw = TempFile::new("s3cret-scylla\n");
+        let mqtt_pw = TempFile::new("s3cret-mqtt");
+        let creds = TempFile::new("-----BEGIN NATS USER JWT-----");
+        let cfg = Config::from_lookup(
+            ALL,
+            lookup(&[
+                ("APP_ENV", "production"),
+                ("SCYLLA_NODES", "10.0.0.1:9042, 10.0.0.2:9042"),
+                ("SCYLLA_USERNAME", "farm_engine"),
+                ("SCYLLA_PASSWORD_FILE", scylla_pw.path()),
+                ("MQTT_HOST", "mqtt.internal"),
+                ("MQTT_USERNAME", "farm-ingest"),
+                ("MQTT_PASSWORD_FILE", mqtt_pw.path()),
+                ("NATS_URL", "tls://nats.internal:4222"),
+                ("NATS_CREDS_FILE", creds.path()),
+            ]),
+        )
+        .expect("complete production config");
+
+        assert_eq!(cfg.scylla_nodes, ["10.0.0.1:9042", "10.0.0.2:9042"]);
+        let scylla = cfg.scylla_auth.as_ref().expect("scylla auth");
+        assert_eq!(scylla.username, "farm_engine");
+        assert_eq!(
+            scylla.password.expose(),
+            "s3cret-scylla",
+            "trailing newline trimmed"
+        );
+        assert_eq!(
+            cfg.mqtt_auth.as_ref().expect("mqtt auth").password.expose(),
+            "s3cret-mqtt"
+        );
+
+        let printed = format!("{cfg:?}");
+        assert!(
+            !printed.contains("s3cret"),
+            "secret leaked into Debug: {printed}"
+        );
+        assert!(printed.contains("[redacted]"));
+    }
+
+    #[test]
+    fn unused_brokers_need_no_config_or_secrets() {
+        let pw = TempFile::new("pw");
+        let cfg = Config::from_lookup(
+            Uses::default(),
+            lookup(&[
+                ("APP_ENV", "staging"),
+                ("SCYLLA_NODES", "10.0.0.1:9042"),
+                ("SCYLLA_USERNAME", "farm_api"),
+                ("SCYLLA_PASSWORD_FILE", pw.path()),
+            ]),
+        )
+        .expect("farm-api needs only ScyllaDB");
+        assert!(cfg.mqtt_auth.is_none() && cfg.nats_creds_file.is_none());
+
+        let msg = err(Config::from_lookup(
+            Uses {
+                nats: true,
+                ..Uses::default()
+            },
+            lookup(&[("APP_ENV", "staging")]),
+        ));
+        assert!(msg.contains("NATS_URL") && !msg.contains("MQTT"), "{msg}");
+    }
+
+    #[test]
+    fn secret_from_both_value_and_file_is_rejected() {
+        let file = TempFile::new("a");
+        let msg = err(Config::from_lookup(
+            ALL,
+            lookup(&[
+                ("MQTT_USERNAME", "u"),
+                ("MQTT_PASSWORD", "plain-value"),
+                ("MQTT_PASSWORD_FILE", file.path()),
+            ]),
+        ));
+        assert!(msg.contains("MQTT_PASSWORD or MQTT_PASSWORD_FILE"), "{msg}");
+        assert!(
+            !msg.contains("plain-value"),
+            "secret leaked into error: {msg}"
+        );
+    }
+
+    #[test]
+    fn half_configured_credentials_are_rejected_even_locally() {
+        let msg = err(Config::from_lookup(
+            ALL,
+            lookup(&[("SCYLLA_USERNAME", "farm")]),
+        ));
+        assert!(msg.contains("SCYLLA_PASSWORD"), "{msg}");
+
+        let msg = err(Config::from_lookup(
+            ALL,
+            lookup(&[("SCYLLA_PASSWORD_FILE", "/nope/missing")]),
+        ));
+        assert!(msg.contains("cannot read /nope/missing"), "{msg}");
+    }
+
+    #[test]
+    fn malformed_values_name_their_variable() {
+        let msg = err(Config::from_lookup(
+            ALL,
+            lookup(&[
+                ("APP_ENV", "prod"),
+                ("MQTT_PORT", "99999"),
+                ("SCYLLA_KEYSPACE", "farm-prod"),
+                ("DB_MAX_IN_FLIGHT", "0"),
+            ]),
+        ));
+        for expected in [
+            "APP_ENV",
+            "MQTT_PORT",
+            "SCYLLA_KEYSPACE",
+            "DB_MAX_IN_FLIGHT",
+        ] {
+            assert!(msg.contains(expected), "{expected} missing from: {msg}");
+        }
+    }
+
+    #[test]
+    fn worker_defaults_only_locally() {
+        let local = WorkerConfig::from_lookup(lookup(&[])).expect("local default");
+        assert_eq!(local.worker_id, "engine-0");
+        assert_eq!(local.workers, ["engine-0"]);
+
+        let msg = format!(
+            "{:#}",
+            WorkerConfig::from_lookup(lookup(&[("APP_ENV", "production")]))
+                .expect_err("WORKER_ID required")
+        );
+        assert!(msg.contains("WORKER_ID is required"), "{msg}");
+    }
+
+    #[test]
+    fn worker_must_be_in_the_worker_set() {
+        let msg = format!(
+            "{:#}",
+            WorkerConfig::from_lookup(lookup(&[
+                ("WORKER_ID", "engine-2"),
+                ("WORKERS", "engine-0,engine-1"),
+            ]))
+            .expect_err("not a member")
+        );
+        assert!(msg.contains("WORKERS must include"), "{msg}");
+    }
 }

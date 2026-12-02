@@ -5,7 +5,7 @@ use std::{collections::HashMap, time::Duration};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use farm_common::{
-    Config, Store,
+    Config, Store, Uses, messaging,
     model::{ReadingPayload, WakeEvent, WakeReason, wake_shard},
     telemetry,
 };
@@ -17,13 +17,14 @@ const MAX_SKEW_SECS: i64 = 600;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cfg = Config::from_env()?;
+    let cfg = Config::from_env(Uses {
+        mqtt: true,
+        nats: true,
+    })?;
     telemetry::init("farm-ingest", cfg.metrics_addr)?;
 
     let store = Store::connect(&cfg).await?;
-    let nats = async_nats::connect(&cfg.nats_url)
-        .await
-        .with_context(|| format!("NATS at {}", cfg.nats_url))?;
+    let nats = messaging::connect_nats(&cfg).await?;
 
     let mut opts = MqttOptions::new(
         format!("farm-ingest-{}", Uuid::new_v4()),
@@ -31,6 +32,9 @@ async fn main() -> Result<()> {
         cfg.mqtt_port,
     );
     opts.set_keep_alive(Duration::from_secs(30));
+    if let Some(auth) = &cfg.mqtt_auth {
+        opts.set_credentials(&auth.username, auth.password.expose());
+    }
     let (client, mut events) = AsyncClient::new(opts, 1024);
     // Shared subscription: several ingest instances split the stream between them.
     client

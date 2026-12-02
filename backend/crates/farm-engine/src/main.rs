@@ -4,11 +4,11 @@ mod field_loop;
 mod safety;
 mod scheduler;
 
-use std::{collections::HashMap, env, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use farm_common::{
-    Config, Store,
+    Config, Store, Uses, WorkerConfig, messaging,
     model::{WakeEvent, WakeReason},
     telemetry,
 };
@@ -19,17 +19,18 @@ use uuid::Uuid;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cfg = Config::from_env()?;
+    let cfg = Config::from_env(Uses {
+        nats: true,
+        ..Uses::default()
+    })?;
     telemetry::init("farm-engine", cfg.metrics_addr)?;
 
     // Worker identity and the live worker set.
     // TODO(Phase 2): replace the static WORKERS list with heartbeats in NATS KV (tech spec §3.2).
-    let me = env::var("WORKER_ID").unwrap_or_else(|_| "engine-0".into());
-    let workers: Vec<String> = env::var("WORKERS")
-        .unwrap_or_else(|_| me.clone())
-        .split(',')
-        .map(|s| s.trim().to_owned())
-        .collect();
+    let WorkerConfig {
+        worker_id: me,
+        workers,
+    } = WorkerConfig::from_env()?;
 
     let store = Store::connect(&cfg).await?;
     let ctx = Arc::new(field_loop::Ctx {
@@ -40,9 +41,7 @@ async fn main() -> Result<()> {
         db_permits: Semaphore::new(cfg.db_max_in_flight),
     });
 
-    let nats = async_nats::connect(&cfg.nats_url)
-        .await
-        .with_context(|| format!("NATS at {}", cfg.nats_url))?;
+    let nats = messaging::connect_nats(&cfg).await?;
     let mut sub = nats.subscribe("wake.>").await?;
     tracing::info!(%me, ?workers, "engine ready, listening on wake.>");
 
