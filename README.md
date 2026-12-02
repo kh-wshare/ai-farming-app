@@ -74,6 +74,6 @@ This is the Phase 1 scaffold. What works and what's next:
 | Engine | Rendezvous scheduler, per-field loops with coalescing and back-pressure, baseline irrigation model, safety guard, decision log + counters + feed | Read 24 h readings and forecast (Q4/Q5), NATS KV heartbeats, valve commands |
 | API | `/health`, field state, farmer feed | Phone OTP + JWT, feedback, overrides, photos, assistant |
 | Web | HeroUI v3 dashboard shell with summary and review queue (sample data) | Live review queue, outbreaks, device health |
-| Mobile | Expo + HeroUI Native, 5 tabs, Home screen reading the feed with offline fallback | Remaining screens from the design canvas |
+| Mobile | Expo + HeroUI Native, 5 tabs. Sign in (phone + SMS code, language picker: English, Khmer draft) and Home (weather, today's advice, fields) built from the design; demo sign-in until the auth API exists | Auth API (FR-01), weather and field-list API, remaining screens |
 
 Unit tests cover the safety guard, scheduler, baseline model, payload parsing and helpers. The schema and the services have not yet been run together against a live ScyllaDB in CI; add an integration job with a ScyllaDB service container as the next step.
