@@ -26,6 +26,8 @@ CREATE TABLE IF NOT EXISTS farm.field_state (
 );
 
 -- Raw sensor readings, one partition per device per day (~0.6 MB).
+-- 2-day compaction windows: 90 days of TTL is 45 windows. ScyllaDB refuses more than
+-- twcs_max_window_count (50), so 1-day windows only fit a TTL of 50 days or less.
 CREATE TABLE IF NOT EXISTS farm.sensor_readings (
   device_id uuid,
   day       date,
@@ -36,7 +38,7 @@ CREATE TABLE IF NOT EXISTS farm.sensor_readings (
 ) WITH CLUSTERING ORDER BY (ts DESC, metric ASC)
   AND default_time_to_live = 7776000
   AND compaction = {'class': 'TimeWindowCompactionStrategy',
-                    'compaction_window_unit': 'DAYS', 'compaction_window_size': 1}
+                    'compaction_window_unit': 'DAYS', 'compaction_window_size': 2}
   AND gc_grace_seconds = 86400;
 
 -- Hourly rollups kept for 2 years (model training, history screens).

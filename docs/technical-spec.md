@@ -207,7 +207,7 @@ CREATE TABLE farm.sensor_readings (
   AND default_time_to_live = 7776000          -- 90 days (launch); 30 days at 100k fields, see §8.4
   AND compaction = {'class': 'TimeWindowCompactionStrategy',
                     'compaction_window_unit': 'DAYS',
-                    'compaction_window_size': 1}
+                    'compaction_window_size': 2}  -- TTL / window ≤ 50 (twcs_max_window_count); 1 day at 30-day TTL
   AND gc_grace_seconds = 86400;
 
 -- Hourly rollups for long-term history and model training.

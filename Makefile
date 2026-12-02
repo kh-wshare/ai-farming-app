@@ -5,7 +5,7 @@ ifneq (,$(wildcard .env))
 include .env
 export
 endif
-.PHONY: help up down schema seed ingest engine api loadsim web mobile test lint
+.PHONY: help up down schema seed ingest engine api loadsim web mobile test it loadtest lint
 
 help: ## List commands
 	@grep -hE '^[a-z-]+:.*##' $(firstword $(MAKEFILE_LIST)) | awk -F':.*## ' '{printf "  %-10s %s\n", $$1, $$2}'
@@ -41,7 +41,13 @@ web: ## Run the agronomist dashboard on :5173
 mobile: ## Start Expo (scan the QR code with Expo Go or run on a simulator)
 	cd mobile && npm run start
 
-test: ## All tests and builds, same as CI
+test: ## Lint, unit tests and builds, same as CI (no database needed)
 	cd backend && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 	cd web && npm run lint && npm run build
 	cd mobile && npm run lint && npm run typecheck
+
+it: ## Integration tests against local ScyllaDB (after `make up schema`)
+	cd backend && cargo test --workspace -- --ignored
+
+loadtest: ## CI load test with pass/fail gates (after `make up schema`; LOAD_* to tune)
+	scripts/loadtest.sh
