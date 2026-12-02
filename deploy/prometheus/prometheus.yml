@@ -1,0 +1,15 @@
+global:
+  scrape_interval: 15s
+
+# Services run on the host during local development; each exposes /metrics on its own port
+# (see .env.example: METRICS_ADDR per service).
+scrape_configs:
+  - job_name: farm-ingest
+    static_configs: [{ targets: ["host.docker.internal:9101"] }]
+  - job_name: farm-engine
+    static_configs: [{ targets: ["host.docker.internal:9102"] }]
+  - job_name: farm-api
+    static_configs: [{ targets: ["host.docker.internal:9103"] }]
+  - job_name: nats
+    metrics_path: /varz
+    static_configs: [{ targets: ["nats:8222"] }]

@@ -1,0 +1,15 @@
+[package]
+name = "farm-notify"
+description = "Push and SMS notifications behind one trait"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

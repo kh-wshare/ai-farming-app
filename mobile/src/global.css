@@ -1,0 +1,25 @@
+@import "tailwindcss";
+@import "uniwind";
+
+@import "heroui-native/styles";
+
+/* End-user path: heroui-native lives in the project's node_modules, one
+   level up from this src/global.css file. */
+@source '../node_modules/heroui-native/lib';
+
+/*
+ * Farm theme: HeroUI tokens with a green accent instead of the default blue.
+ * Same values as web/src/index.css so the app and dashboard look the same.
+ */
+@layer theme {
+  :root {
+    @variant light {
+      --accent: oklch(0.527 0.137 150.07);
+      --accent-foreground: oklch(1 0 0);
+    }
+    @variant dark {
+      --accent: oklch(0.72 0.17 150);
+      --accent-foreground: oklch(0.2 0.03 150);
+    }
+  }
+}

@@ -1,0 +1,25 @@
+# Rust
+backend/target/
+backend/sim-devices.csv
+
+# Node
+node_modules/
+web/dist/
+mobile/.expo/
+mobile/dist/
+mobile/web-build/
+mobile/ios/
+mobile/android/
+
+# Env and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/*
+!.vscode/extensions.json

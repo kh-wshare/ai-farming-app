@@ -1,0 +1,140 @@
+//! Domain types shared across services.
+
+use std::collections::HashMap;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// The loop's working memory: one row in `farm.field_state`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FieldState {
+    pub field_id: Uuid,
+    pub farmer_id: Option<Uuid>,
+    pub crop: String,
+    pub stage: String,
+    pub grid_cell: String,
+    pub soil_moisture: Option<f32>,
+    pub last_reading_at: Option<DateTime<Utc>>,
+    pub last_decision: Option<String>,
+    pub automation_enabled: bool,
+    pub auto_threshold: f32,
+    pub max_litres_day: f32,
+    pub thresholds: HashMap<String, f32>,
+}
+
+impl FieldState {
+    /// Lower bound of the target soil-moisture band for the current crop stage (percent).
+    pub fn moisture_target_low(&self) -> f32 {
+        self.thresholds.get("moisture_low").copied().unwrap_or(25.0)
+    }
+}
+
+/// A device reading as published over MQTT (`farm/{farm_id}/device/{device_id}/reading`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReadingPayload {
+    /// Unix seconds, set by the device.
+    pub ts: i64,
+    /// Metric name → value, e.g. `{"soil_moisture": 18.2}`.
+    pub m: HashMap<String, f32>,
+    /// Battery voltage.
+    #[serde(default)]
+    pub bat: Option<f32>,
+    /// Monotonic sequence number for gap detection.
+    #[serde(default)]
+    pub seq: Option<u64>,
+}
+
+/// A wake event sent from ingest to the decision engine over NATS (`wake.<shard>`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WakeEvent {
+    pub field_id: Uuid,
+    pub reason: WakeReason,
+    pub ts: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WakeReason {
+    Data,
+    Weather,
+    Timer,
+    Feedback,
+}
+
+/// Hourly forecast for one grid cell.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForecastHour {
+    pub hour: DateTime<Utc>,
+    pub rain_mm: f32,
+    pub temp_c: f32,
+    pub wind_kmh: f32,
+}
+
+/// What a model proposes before the safety guard checks it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Proposal {
+    Irrigate {
+        litres: f32,
+        confidence: f32,
+        reason: String,
+    },
+    Wait {
+        confidence: f32,
+        reason: String,
+    },
+}
+
+impl Proposal {
+    pub fn confidence(&self) -> f32 {
+        match self {
+            Proposal::Irrigate { confidence, .. } | Proposal::Wait { confidence, .. } => {
+                *confidence
+            }
+        }
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Proposal::Irrigate { .. } => "irrigate",
+            Proposal::Wait { .. } => "wait",
+        }
+    }
+}
+
+/// Number of NATS wake shards. Keep in sync between ingest and engine.
+pub const WAKE_SHARDS: u32 = 1024;
+
+/// Shard a field's wake events go to.
+pub fn wake_shard(field_id: Uuid) -> u32 {
+    // FNV-1a over the UUID bytes: stable across processes and Rust versions.
+    let mut hash: u32 = 0x811c_9dc5;
+    for b in field_id.as_bytes() {
+        hash ^= u32::from(*b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash % WAKE_SHARDS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reading_payload_parses_device_json() {
+        let json = r#"{"ts":1764633600,"m":{"soil_moisture":18.2,"soil_temp":27.1},"bat":3.71,"seq":1042}"#;
+        let p: ReadingPayload = serde_json::from_str(json).expect("valid payload");
+        assert_eq!(p.ts, 1_764_633_600);
+        assert_eq!(p.m.get("soil_moisture"), Some(&18.2));
+        assert_eq!(p.seq, Some(1042));
+    }
+
+    #[test]
+    fn wake_shard_is_stable_and_in_range() {
+        let id = Uuid::parse_str("6f9619ff-8b86-d011-b42d-00cf4fc964ff").expect("uuid");
+        let a = wake_shard(id);
+        assert_eq!(a, wake_shard(id));
+        assert!(a < WAKE_SHARDS);
+    }
+}

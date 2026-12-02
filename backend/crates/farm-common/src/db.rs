@@ -1,0 +1,340 @@
+//! ScyllaDB access.
+//!
+//! Rules (tech spec §4.3 and §5):
+//! * every statement is prepared once at startup and names a full partition key;
+//! * reads that drive decisions and all writes use `LOCAL_QUORUM`, dashboard reads `LOCAL_ONE`;
+//! * counter updates are **not** idempotent, so they are never retried automatically.
+
+use std::{collections::HashMap, sync::Arc, time::Duration};
+
+use anyhow::{Context, Result};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use scylla::{
+    client::{session::Session, session_builder::SessionBuilder},
+    statement::{Consistency, prepared::PreparedStatement},
+    value::CqlTimeuuid,
+};
+use uuid::Uuid;
+
+use crate::{Config, model::FieldState};
+
+/// Shared handle to the session plus every prepared statement the services use.
+#[derive(Clone)]
+pub struct Store {
+    session: Arc<Session>,
+    q: Arc<Statements>,
+}
+
+struct Statements {
+    get_field_state: PreparedStatement,
+    update_field_decision: PreparedStatement,
+    insert_reading: PreparedStatement,
+    update_device_seen: PreparedStatement,
+    get_device_field: PreparedStatement,
+    insert_decision: PreparedStatement,
+    incr_evaluations: PreparedStatement,
+    incr_decisions: PreparedStatement,
+    insert_feed: PreparedStatement,
+    get_feed: PreparedStatement,
+}
+
+/// One item in a farmer's recommendations feed.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct FeedItem {
+    pub created_at: Uuid,
+    pub field_id: Uuid,
+    pub decision_id: Uuid,
+    pub title: String,
+    pub reason: String,
+    pub confidence: f32,
+    pub status: String,
+}
+
+/// Everything recorded about one decision (tech spec §3.5).
+#[derive(Debug, Clone)]
+pub struct DecisionRecord<'a> {
+    pub field_id: Uuid,
+    pub farmer_id: Option<Uuid>,
+    pub kind: &'a str,
+    pub inputs_json: String,
+    pub output_json: String,
+    pub confidence: f32,
+    pub model_version: &'a str,
+    pub guard_result: &'a str,
+    pub title: String,
+    pub reason: String,
+    pub soil_moisture: Option<f32>,
+}
+
+impl Store {
+    pub async fn connect(cfg: &Config) -> Result<Self> {
+        let session = SessionBuilder::new()
+            .known_nodes(&cfg.scylla_nodes)
+            .use_keyspace(&cfg.scylla_keyspace, false)
+            .build()
+            .await
+            .with_context(|| format!("cannot connect to ScyllaDB at {:?}", cfg.scylla_nodes))?;
+
+        let t = cfg.db_timeout;
+        let q = Statements {
+            get_field_state: prepare(&session, t, Consistency::LocalQuorum, true,
+                "SELECT field_id, farmer_id, crop, stage, grid_cell, soil_moisture, last_reading_at, \
+                 last_decision, automation_enabled, auto_threshold, max_litres_day, thresholds \
+                 FROM field_state WHERE field_id = ?").await?,
+            update_field_decision: prepare(&session, t, Consistency::LocalQuorum, true,
+                "UPDATE field_state SET last_decision = ?, last_decision_id = ?, last_decided_at = ?, \
+                 soil_moisture = ? WHERE field_id = ?").await?,
+            insert_reading: prepare(&session, t, Consistency::LocalQuorum, true,
+                "INSERT INTO sensor_readings (device_id, day, ts, metric, value) VALUES (?, ?, ?, ?, ?)").await?,
+            update_device_seen: prepare(&session, t, Consistency::LocalOne, true,
+                "UPDATE device_status SET last_seen = ?, battery = ? WHERE device_id = ?").await?,
+            get_device_field: prepare(&session, t, Consistency::LocalOne, true,
+                "SELECT field_id FROM devices WHERE device_id = ?").await?,
+            insert_decision: prepare(&session, t, Consistency::LocalQuorum, true,
+                "INSERT INTO decision_log (field_id, month, decision_id, kind, inputs, output, confidence, \
+                 model_version, guard_result) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").await?,
+            incr_evaluations: prepare(&session, t, Consistency::LocalQuorum, false,
+                "UPDATE field_counters SET evaluations = evaluations + 1 WHERE field_id = ? AND day = ?").await?,
+            incr_decisions: prepare(&session, t, Consistency::LocalQuorum, false,
+                "UPDATE field_counters SET decisions = decisions + 1 WHERE field_id = ? AND day = ?").await?,
+            insert_feed: prepare(&session, t, Consistency::LocalQuorum, true,
+                "INSERT INTO feed_by_farmer (farmer_id, created_at, field_id, decision_id, title, reason, \
+                 confidence, status) VALUES (?, ?, ?, ?, ?, ?, ?, 'new')").await?,
+            get_feed: prepare(&session, t, Consistency::LocalOne, true,
+                "SELECT created_at, field_id, decision_id, title, reason, confidence, status \
+                 FROM feed_by_farmer WHERE farmer_id = ? LIMIT ?").await?,
+        };
+
+        tracing::info!(nodes = ?cfg.scylla_nodes, keyspace = %cfg.scylla_keyspace, "connected to ScyllaDB");
+        Ok(Self {
+            session: Arc::new(session),
+            q: Arc::new(q),
+        })
+    }
+
+    /// Q3: the loop's working memory.
+    pub async fn field_state(&self, field_id: Uuid) -> Result<Option<FieldState>> {
+        type Row = (
+            Uuid,
+            Option<Uuid>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<f32>,
+            Option<DateTime<Utc>>,
+            Option<String>,
+            Option<bool>,
+            Option<f32>,
+            Option<f32>,
+            Option<HashMap<String, f32>>,
+        );
+        let rows = self
+            .session
+            .execute_unpaged(&self.q.get_field_state, (field_id,))
+            .await?
+            .into_rows_result()?;
+        let Some(r) = rows.maybe_first_row::<Row>()? else {
+            return Ok(None);
+        };
+        Ok(Some(FieldState {
+            field_id: r.0,
+            farmer_id: r.1,
+            crop: r.2.unwrap_or_default(),
+            stage: r.3.unwrap_or_default(),
+            grid_cell: r.4.unwrap_or_default(),
+            soil_moisture: r.5,
+            last_reading_at: r.6,
+            last_decision: r.7,
+            automation_enabled: r.8.unwrap_or(false),
+            auto_threshold: r.9.unwrap_or(0.85),
+            max_litres_day: r.10.unwrap_or(0.0),
+            thresholds: r.11.unwrap_or_default(),
+        }))
+    }
+
+    /// Which field a device belongs to (cached by callers).
+    pub async fn device_field(&self, device_id: Uuid) -> Result<Option<Uuid>> {
+        let rows = self
+            .session
+            .execute_unpaged(&self.q.get_device_field, (device_id,))
+            .await?
+            .into_rows_result()?;
+        Ok(rows
+            .maybe_first_row::<(Option<Uuid>,)>()?
+            .and_then(|(f,)| f))
+    }
+
+    /// Q1 + Q2: store one reading (one row per metric) and mark the device as seen.
+    pub async fn insert_reading(
+        &self,
+        device_id: Uuid,
+        ts: DateTime<Utc>,
+        metrics: &HashMap<String, f32>,
+        battery: Option<f32>,
+    ) -> Result<()> {
+        let day = ts.date_naive();
+        for (metric, value) in metrics {
+            self.session
+                .execute_unpaged(
+                    &self.q.insert_reading,
+                    (device_id, day, ts, metric.as_str(), *value),
+                )
+                .await?;
+        }
+        self.session
+            .execute_unpaged(&self.q.update_device_seen, (ts, battery, device_id))
+            .await?;
+        Ok(())
+    }
+
+    /// Counts an evaluation that produced no change (tech spec §3.5).
+    pub async fn count_evaluation(&self, field_id: Uuid, now: DateTime<Utc>) -> Result<()> {
+        self.session
+            .execute_unpaged(&self.q.incr_evaluations, (field_id, now.date_naive()))
+            .await?;
+        Ok(())
+    }
+
+    /// Q6–Q9: write a decision to the log, the field state, the counters and the farmer's feed.
+    /// Non-counter writes are idempotent on `decision_id`, so the caller may retry the whole call.
+    pub async fn record_decision(
+        &self,
+        d: &DecisionRecord<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<Uuid> {
+        let decision_id = new_timeuuid();
+        let tid = CqlTimeuuid::from(decision_id);
+        let month = month_key(now);
+        let day: NaiveDate = now.date_naive();
+
+        let log = self.session.execute_unpaged(
+            &self.q.insert_decision,
+            (
+                d.field_id,
+                month.as_str(),
+                tid,
+                d.kind,
+                d.inputs_json.as_str(),
+                d.output_json.as_str(),
+                d.confidence,
+                d.model_version,
+                d.guard_result,
+            ),
+        );
+        let state = self.session.execute_unpaged(
+            &self.q.update_field_decision,
+            (d.kind, tid, now, d.soil_moisture, d.field_id),
+        );
+        let counter = self
+            .session
+            .execute_unpaged(&self.q.incr_decisions, (d.field_id, day));
+        let (a, b, c) = tokio::join!(log, state, counter);
+        a?;
+        b?;
+        c?;
+
+        if let Some(farmer_id) = d.farmer_id {
+            self.session
+                .execute_unpaged(
+                    &self.q.insert_feed,
+                    (
+                        farmer_id,
+                        tid,
+                        d.field_id,
+                        tid,
+                        d.title.as_str(),
+                        d.reason.as_str(),
+                        d.confidence,
+                    ),
+                )
+                .await?;
+        }
+        Ok(decision_id)
+    }
+
+    /// Q11: newest recommendations for a farmer.
+    pub async fn feed(&self, farmer_id: Uuid, limit: i32) -> Result<Vec<FeedItem>> {
+        type Row = (
+            CqlTimeuuid,
+            Option<Uuid>,
+            Option<CqlTimeuuid>,
+            Option<String>,
+            Option<String>,
+            Option<f32>,
+            Option<String>,
+        );
+        let rows = self
+            .session
+            .execute_unpaged(&self.q.get_feed, (farmer_id, limit))
+            .await?
+            .into_rows_result()?;
+        let mut out = Vec::new();
+        for r in rows.rows::<Row>()? {
+            let r = r?;
+            out.push(FeedItem {
+                created_at: Uuid::from(r.0),
+                field_id: r.1.unwrap_or_default(),
+                decision_id: r.2.map(Uuid::from).unwrap_or_default(),
+                title: r.3.unwrap_or_default(),
+                reason: r.4.unwrap_or_default(),
+                confidence: r.5.unwrap_or_default(),
+                status: r.6.unwrap_or_else(|| "new".into()),
+            });
+        }
+        Ok(out)
+    }
+}
+
+async fn prepare(
+    session: &Session,
+    timeout: Duration,
+    consistency: Consistency,
+    idempotent: bool,
+    cql: &str,
+) -> Result<PreparedStatement> {
+    let mut ps = session
+        .prepare(cql)
+        .await
+        .with_context(|| format!("prepare failed: {cql}"))?;
+    ps.set_consistency(consistency);
+    ps.set_request_timeout(Some(timeout));
+    ps.set_is_idempotent(idempotent);
+    Ok(ps)
+}
+
+/// `'2026-12'` style bucket used by `decision_log`.
+pub fn month_key(t: DateTime<Utc>) -> String {
+    format!("{:04}-{:02}", t.year(), t.month())
+}
+
+/// Version-1 (time-based) UUID for `timeuuid` columns.
+pub fn new_timeuuid() -> Uuid {
+    let node: [u8; 6] = rand_node();
+    Uuid::now_v1(&node)
+}
+
+fn rand_node() -> [u8; 6] {
+    let b = Uuid::new_v4().into_bytes();
+    // Set the multicast bit, as RFC 4122 asks for random node ids.
+    [b[0] | 0x01, b[1], b[2], b[3], b[4], b[5]]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn month_key_is_zero_padded() {
+        let t = Utc
+            .with_ymd_and_hms(2026, 3, 9, 12, 0, 0)
+            .single()
+            .expect("valid date");
+        assert_eq!(month_key(t), "2026-03");
+    }
+
+    #[test]
+    fn timeuuids_are_version_1() {
+        assert_eq!(new_timeuuid().get_version_num(), 1);
+    }
+}

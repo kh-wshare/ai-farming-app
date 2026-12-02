@@ -1,0 +1,79 @@
+# AI Farming App
+
+One AI decision loop per field, running concurrently in Rust, with ScyllaDB as shared, persistent memory. Farmers get timely advice (irrigate, spray, fertilize, harvest) on a React Native app; agronomists review uncertain advice on a web dashboard.
+
+| | |
+| --- | --- |
+| Requirements | [docs/requirements.md](docs/requirements.md) · [live doc](https://claude.ai/artifact/JtY3f8WYQnAfqgiQFHhozt) |
+| Technical spec | [docs/technical-spec.md](docs/technical-spec.md) |
+| UX/UI design (HeroUI v3) | [design canvas](https://claude.ai/artifact/S2kJD9tKVxsqwvqhmQ3uqU) |
+| Tasks | [Trello board](https://trello.com/b/cudDOvH6/ai-farming-app) |
+| Definition of Done | [docs/definition-of-done.md](docs/definition-of-done.md) |
+
+## Repository layout
+
+```text
+backend/                 Rust workspace (tokio, axum, scylla driver)
+  crates/farm-common     config, domain types, ScyllaDB store, telemetry
+  crates/farm-models     decision models (rule-based irrigation baseline)
+  crates/farm-engine     scheduler + one async loop per field + safety guard
+  crates/farm-ingest     MQTT readings → ScyllaDB → NATS wake events
+  crates/farm-api        REST API for app and dashboard
+  crates/farm-notify     push / SMS behind one trait
+  crates/farm-loadsim    synthetic sensor traffic for load tests
+web/                     Agronomist dashboard: React 19, Vite, Tailwind v4, HeroUI v3
+mobile/                  Farmer app: React Native (Expo), HeroUI Native, Uniwind
+schema/                  CQL keyspace + versioned migrations
+scripts/                 migrate.sh, seed.sh, seed.cql
+deploy/                  Prometheus, Grafana, Mosquitto config
+docs/                    requirements, technical spec, Definition of Done
+```
+
+## Prerequisites
+
+Rust (stable, 1.88+), Node 22, Docker with Compose. For the mobile app: the Expo Go app on a phone, or Android Studio / Xcode simulators.
+
+## Run it locally
+
+```bash
+cp .env.example .env
+make up        # ScyllaDB, MQTT, NATS, Prometheus, Grafana
+make schema    # keyspace + tables
+make seed      # demo farmer, farm, 3 fields, 1 sensor
+
+# each in its own terminal
+make api       # http://localhost:8080/health
+make ingest
+make engine
+make web       # http://localhost:5173
+make mobile    # scan the QR code with Expo Go
+```
+
+Send a test reading for the demo sensor (any MQTT client):
+
+```bash
+mosquitto_pub -h localhost -t "farm/22222222-2222-2222-2222-222222222222/device/44444444-4444-4444-4444-444444444401/reading" \
+  -m "{\"ts\": $(date +%s), \"m\": {\"soil_moisture\": 18.2}, \"bat\": 3.7}"
+```
+
+The engine logs a decision, and `GET /v1/feed?farmer_id=11111111-1111-1111-1111-111111111111` returns it.
+
+Load test: `SIM_FIELDS=1000 make loadsim`, then `make seed` again to register the simulated devices. Metrics are in Grafana at http://localhost:3000.
+
+## Checks
+
+`make test` runs what CI runs: Rust fmt, clippy, tests; web lint and build; mobile lint and type check.
+
+## Status
+
+This is the Phase 1 scaffold. What works and what's next:
+
+| Area | Now | Next (Trello) |
+| --- | --- | --- |
+| Ingest | MQTT intake, validation, de-dup by key, readings stored, wake events | HTTPS intake, gateway replay, per-device auth |
+| Engine | Rendezvous scheduler, per-field loops with coalescing and back-pressure, baseline irrigation model, safety guard, decision log + counters + feed | Read 24 h readings and forecast (Q4/Q5), NATS KV heartbeats, valve commands |
+| API | `/health`, field state, farmer feed | Phone OTP + JWT, feedback, overrides, photos, assistant |
+| Web | HeroUI v3 dashboard shell with summary and review queue (sample data) | Live review queue, outbreaks, device health |
+| Mobile | Expo + HeroUI Native, 5 tabs, Home screen reading the feed with offline fallback | Remaining screens from the design canvas |
+
+Unit tests cover the safety guard, scheduler, baseline model, payload parsing and helpers. The schema and the services have not yet been run together against a live ScyllaDB in CI; add an integration job with a ScyllaDB service container as the next step.

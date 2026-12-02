@@ -1,0 +1,31 @@
+/* Order matters: Tailwind first, then HeroUI v3 styles. */
+@import "tailwindcss";
+@import "@heroui/styles";
+
+/*
+ * Farm theme: HeroUI v3 tokens with a green accent instead of the default blue.
+ * Same values as mobile/src/global.css so web and app look the same.
+ * #15803D ≈ oklch(0.527 0.137 150.07): white text on it passes 4.5:1.
+ */
+:root,
+[data-theme="light"] {
+  --accent: oklch(0.527 0.137 150.07);
+  --accent-foreground: oklch(1 0 0);
+  --radius: 0.75rem;
+}
+
+.dark,
+[data-theme="dark"] {
+  --accent: oklch(0.72 0.17 150);
+  --accent-foreground: oklch(0.2 0.03 150);
+}
+
+html {
+  font-family: Inter, ui-sans-serif, system-ui, sans-serif;
+}
+
+body {
+  margin: 0;
+  background: var(--background);
+  color: var(--foreground);
+}

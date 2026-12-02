@@ -1,0 +1,41 @@
+# Shortcuts for local development. Run `make help` to list them.
+.PHONY: help up down schema seed ingest engine api loadsim web mobile test lint
+
+help: ## List commands
+	@grep -E '^[a-z-]+:.*##' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-10s %s\n", $$1, $$2}'
+
+up: ## Start ScyllaDB, MQTT, NATS, Prometheus, Grafana
+	docker compose up -d
+	@echo "Waiting for ScyllaDB…"; until docker compose exec -T scylla cqlsh -e 'DESCRIBE KEYSPACES' >/dev/null 2>&1; do sleep 3; done; echo "ScyllaDB ready"
+
+down: ## Stop containers (data kept in the scylla-data volume)
+	docker compose down
+
+schema: ## Create keyspace and apply migrations
+	scripts/migrate.sh local
+
+seed: ## Load sample farm, fields and devices
+	scripts/seed.sh
+
+ingest: ## Run farm-ingest
+	cd backend && METRICS_ADDR=0.0.0.0:9101 cargo run -p farm-ingest
+
+engine: ## Run farm-engine
+	cd backend && METRICS_ADDR=0.0.0.0:9102 cargo run -p farm-engine
+
+api: ## Run farm-api on :8080
+	cd backend && METRICS_ADDR=0.0.0.0:9103 cargo run -p farm-api
+
+loadsim: ## Publish readings for SIM_FIELDS fields (default 50)
+	cd backend && cargo run --release -p farm-loadsim
+
+web: ## Run the agronomist dashboard on :5173
+	cd web && npm run dev
+
+mobile: ## Start Expo (scan the QR code with Expo Go or run on a simulator)
+	cd mobile && npm run start
+
+test: ## All tests and builds, same as CI
+	cd backend && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
+	cd web && npm run lint && npm run build
+	cd mobile && npm run lint && npm run typecheck

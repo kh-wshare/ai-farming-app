@@ -1,0 +1,62 @@
+# Local development infrastructure. The Rust services, web and mobile apps run on your machine
+# (see README "Run it locally") and connect to these containers on localhost.
+#
+#   docker compose up -d          start everything
+#   scripts/migrate.sh            create keyspace + tables
+#   scripts/seed.sh               load sample data
+#
+# For production-grade database dashboards, run the Scylla Monitoring Stack separately:
+# https://monitoring.docs.scylladb.com
+
+services:
+  scylla:
+    image: scylladb/scylla:2025.1
+    # Small footprint for laptops. Never use these flags in production.
+    command: --smp 1 --memory 1G --overprovisioned 1 --developer-mode 1
+    ports:
+      - "9042:9042"   # CQL
+    volumes:
+      - scylla-data:/var/lib/scylla
+    healthcheck:
+      test: ["CMD-SHELL", "cqlsh -e 'DESCRIBE KEYSPACES' > /dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  mqtt:
+    image: eclipse-mosquitto:2
+    ports:
+      - "1883:1883"
+    volumes:
+      - ./deploy/mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+
+  nats:
+    image: nats:2
+    command: -js -m 8222
+    ports:
+      - "4222:4222"   # clients
+      - "8222:8222"   # monitoring
+
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  grafana:
+    image: grafana/grafana:11.5.0
+    ports:
+      - "3000:3000"
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+    depends_on:
+      - prometheus
+
+volumes:
+  scylla-data:

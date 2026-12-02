@@ -1,0 +1,568 @@
+# AI Farming App — Technical Specification
+
+Version 1.0 · 2026-12-02 · Companion to *AI Farming App — Requirements Document* (FR/NFR/UC IDs refer to it)
+
+## 1. Purpose and scope
+
+This spec describes how v1 is built: the Rust services, the decision-loop runtime, the ScyllaDB schema and queries, the interfaces, capacity estimates and how the system is tested and operated. It covers the backend and its contracts with the mobile app and devices. Mobile UI design is out of scope.
+
+**Design principles**
+
+1. Every hot-path database access is a single-partition read or write with a prepared statement.
+2. One long-lived async task per field; loops share memory only through ScyllaDB.
+3. Back-pressure everywhere: bounded queues and capped in-flight queries, never unbounded buffering.
+4. Safety rules live outside the AI models and cannot be bypassed by them.
+5. p99 latency is measured on every release against loop count (NFR-06).
+
+## 2. Components
+
+| Service | Crate | Responsibility | Scales by |
+| --- | --- | --- | --- |
+| Ingest | `farm-ingest` | MQTT/HTTPS intake, validation, de-dup, write `sensor_readings`, update `device_status`, publish wake events | Stateless; MQTT shared subscriptions |
+| Weather puller | `farm-ingest` (bin `weather`) | Hourly forecasts per grid cell, write `weather_by_cell`, wake affected loops on significant change | Single active instance + standby |
+| Decision engine | `farm-engine` | Scheduler + one tokio task per field; models; safety guard; writes decisions | Add workers; fields re-hashed |
+| Model server | `farm-models` (in-process) + external LLM service | Irrigation/fertilizer/yield models (ONNX); image model; LLM for explanations and Q&A | In-process scales with engine; LLM separately |
+| API | `farm-api` | REST + SSE for app and dashboard; auth; RBAC | Stateless behind load balancer |
+| Notifier | `farm-notify` | Push (FCM) and SMS, rate limiting, delivery tracking | Stateless workers |
+| Load simulator | `farm-loadsim` | Synthetic fields and devices for load tests | Test only |
+| Shared library | `farm-common` | Types, CQL statements, metrics, config, errors | — |
+
+**Workspace layout**
+
+```text
+farm/
+├── Cargo.toml              # [workspace]
+├── crates/
+│   ├── farm-common/        # domain types, db.rs (prepared statements), metrics.rs
+│   ├── farm-ingest/
+│   ├── farm-engine/        # scheduler.rs, field_loop.rs, safety.rs, decide/
+│   ├── farm-models/        # onnx runtime wrappers, feature builders
+│   ├── farm-api/
+│   ├── farm-notify/
+│   └── farm-loadsim/
+├── schema/                 # V001__init.cql, V002__...cql
+└── deploy/                 # helm charts / compose, grafana dashboards
+```
+
+**Key dependencies**
+
+| Purpose | Crate |
+| --- | --- |
+| Async runtime | `tokio` (multi-thread) |
+| ScyllaDB driver | `scylla` (scylla-rust-driver) |
+| HTTP | `axum`, `tower`, `tower-http` |
+| MQTT client | `rumqttc` |
+| Internal messaging | `async-nats` (NATS JetStream for wake events) |
+| Models | `ort` (ONNX Runtime) |
+| Serialization | `serde`, `serde_json`, `ciborium` (CBOR for device payloads) |
+| Observability | `tracing`, `tracing-subscriber`, `metrics`, `metrics-exporter-prometheus` |
+| Errors | `thiserror`, `anyhow` (binaries only) |
+
+## 3. Decision loop design
+
+### 3.1 Lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Observe: wake event or timer (15 min)
+    Observe --> Recall: read field_state, last 24 h readings, weather
+    Recall --> Decide: build features, run model
+    Decide --> Guard: proposed action
+    Guard --> Act: allowed
+    Guard --> Log: blocked (reason logged)
+    Act --> Log: valve command / recommendation / alert
+    Log --> Remember: write field_state, decision_log, counters, feed
+    Remember --> Idle
+```
+
+### 3.2 Scheduling
+
+- Fields are assigned to engine workers by **consistent hashing** (rendezvous hashing over the live worker set, 128 virtual nodes per worker). Worker membership is tracked in NATS KV with a 10 s heartbeat.
+- When membership changes, each worker computes its new field set, stops loops it no longer owns (after finishing the current iteration) and starts new ones. A field is owned by exactly one worker; a 15 s hand-over grace period prevents double ownership.
+- No lightweight transactions (LWT) on the hot path. LWT needs extra round trips (Paxos) and would add latency to every iteration.
+
+### 3.3 Wake events
+
+- Ingest publishes `wake.<shard>` on NATS (`shard = hash(field_id) % 1024`) with `{field_id, reason, ts}`.
+- Workers subscribe to the shards they own. Events for the same field are **coalesced**: if a loop is busy, further wakes only set a "dirty" flag, so a burst of 10 readings causes one extra iteration, not 10.
+- A timer wakes every loop at least every 15 minutes, so a lost event delays a decision but never drops it.
+
+### 3.4 Loop skeleton (Rust)
+
+```rust
+use std::{sync::Arc, time::{Duration, Instant}};
+use tokio::sync::{mpsc, Semaphore};
+use uuid::Uuid;
+
+pub struct Ctx {
+    pub store: farm_common::db::Store,        // prepared statements on a shared Session
+    pub models: farm_models::Models,
+    pub safety: crate::safety::Guard,
+    pub notify: crate::notify::Client,
+    pub db_permits: Arc<Semaphore>,           // caps in-flight queries per worker
+}
+
+pub enum Wake { Data, Weather, Timer, Feedback }
+
+pub async fn run_field_loop(field_id: Uuid, mut wake: mpsc::Receiver<Wake>, ctx: Arc<Ctx>) {
+    let mut timer = tokio::time::interval(Duration::from_secs(15 * 60));
+    loop {
+        let reason = tokio::select! {
+            msg = wake.recv() => match msg { Some(w) => w, None => break },  // channel closed: field handed over
+            _ = timer.tick() => Wake::Timer,
+        };
+        // Coalesce: drain anything that queued while we were busy.
+        while wake.try_recv().is_ok() {}
+
+        let started = Instant::now();
+        if let Err(e) = iterate(field_id, reason, &ctx).await {
+            tracing::warn!(%field_id, error = %e, "loop iteration failed");
+            metrics::counter!("loop_errors_total").increment(1);
+        }
+        metrics::histogram!("loop_iteration_seconds").record(started.elapsed().as_secs_f64());
+    }
+}
+
+async fn iterate(field_id: Uuid, reason: Wake, ctx: &Ctx) -> anyhow::Result<()> {
+    let _permit = ctx.db_permits.acquire().await?;
+    // Observe + Recall: independent single-partition reads, issued concurrently.
+    let (state, readings, weather) = tokio::try_join!(
+        ctx.store.field_state(field_id),
+        ctx.store.readings_last_24h(field_id),
+        ctx.store.weather_for_field(field_id),
+    )?;
+    // Decide
+    let proposal = ctx.models.decide(&state, &readings, &weather, reason)?;
+    // Guard: hard limits that the model cannot override (NFR-13)
+    let verdict = ctx.safety.check(&state, &weather, &proposal);
+    // Act
+    if verdict.allowed() && proposal.changes(&state) {
+        ctx.notify.send(&state, &proposal).await?;
+    }
+    // Remember: writes issued concurrently
+    ctx.store.record_decision(field_id, &state, &proposal, &verdict).await?;
+    Ok(())
+}
+```
+
+### 3.5 What counts as a decision
+
+Each iteration is an **evaluation**. When an evaluation produces a new recommendation, an alert, a device command or a safety block, it is a **decision**: it is written to `decision_log` in full (NFR-12). Evaluations with no change are only counted (`field_counters.evaluations`). This keeps the decision log about 20× smaller (see §8.4).
+
+### 3.6 Safety guard rules (v1)
+
+| Rule | Check | On fail |
+| --- | --- | --- |
+| Daily water cap | `water_litres_today + proposal.litres ≤ field.max_litres_day` | Block, alert farmer |
+| Stale data | Newest reading < 30 min old before any valve command | Block command, advise only |
+| Rain forecast | No irrigation if ≥ 10 mm rain forecast in next 12 h (configurable) | Downgrade to "wait" |
+| No spraying in rain/wind | Rain > 0 or wind > 15 km/h in next 6 h | Block spray advice |
+| Confidence floor | Automation only if `confidence ≥ field.auto_threshold` (default 0.85) | Advise only |
+| Opt-in | Automation only if `field.automation_enabled` | Advise only |
+
+## 4. Data model (CQL)
+
+Keyspace and replication:
+
+```sql
+CREATE KEYSPACE farm WITH replication = {
+  'class': 'NetworkTopologyStrategy', 'dc1': 3
+} AND tablets = {'enabled': true};
+```
+
+### 4.1 Hot-path tables
+
+```sql
+-- Loop working memory: single-row partition, read and written every iteration.
+CREATE TABLE farm.field_state (
+  field_id           uuid PRIMARY KEY,
+  farm_id            uuid,
+  farmer_id          uuid,
+  crop               text,
+  stage              text,
+  grid_cell          text,          -- weather lookup key
+  region_id          text,
+  soil_moisture      float,
+  last_reading_at    timestamp,
+  last_decision      text,
+  last_decision_id   timeuuid,
+  last_decided_at    timestamp,
+  automation_enabled boolean,
+  auto_threshold     float,
+  max_litres_day     float,
+  thresholds         map<text, float>,
+  model_version      text
+);
+
+-- Raw sensor time series. Day bucket bounds partition size (§8.5).
+CREATE TABLE farm.sensor_readings (
+  device_id uuid,
+  day       date,
+  ts        timestamp,
+  metric    text,
+  value     float,
+  PRIMARY KEY ((device_id, day), ts, metric)
+) WITH CLUSTERING ORDER BY (ts DESC, metric ASC)
+  AND default_time_to_live = 7776000          -- 90 days (launch); 30 days at 100k fields, see §8.4
+  AND compaction = {'class': 'TimeWindowCompactionStrategy',
+                    'compaction_window_unit': 'DAYS',
+                    'compaction_window_size': 1}
+  AND gc_grace_seconds = 86400;
+
+-- Hourly rollups for long-term history and model training.
+CREATE TABLE farm.sensor_hourly (
+  device_id uuid,
+  month     text,                              -- '2026-12'
+  hour      timestamp,
+  metric    text,
+  min_v float, max_v float, avg_v float, n int,
+  PRIMARY KEY ((device_id, month), hour, metric)
+) WITH CLUSTERING ORDER BY (hour DESC, metric ASC)
+  AND default_time_to_live = 63072000;        -- 2 years
+
+-- Which devices belong to a field (read once when a loop starts, cached).
+CREATE TABLE farm.devices_by_field (
+  field_id  uuid,
+  device_id uuid,
+  kind      text,                              -- 'soil', 'weather', 'valve'
+  PRIMARY KEY (field_id, device_id)
+);
+
+-- Append-only decision audit log (NFR-12).
+CREATE TABLE farm.decision_log (
+  field_id      uuid,
+  month         text,
+  decision_id   timeuuid,
+  kind          text,                          -- irrigate, wait, alert, spray, fertilize, blocked
+  inputs        text,                          -- JSON snapshot of features
+  output        text,                          -- JSON proposal
+  confidence    float,
+  model_version text,
+  guard_result  text,
+  feedback      text,                          -- accept | reject | snooze (set later)
+  PRIMARY KEY ((field_id, month), decision_id)
+) WITH CLUSTERING ORDER BY (decision_id DESC)
+  AND default_time_to_live = 63072000;        -- 2 years
+
+-- Incremental metrics without read-before-write.
+CREATE TABLE farm.field_counters (
+  field_id      uuid,
+  day           date,
+  evaluations   counter,
+  decisions     counter,
+  water_litres  counter,                       -- litres, integer
+  alerts_sent   counter,
+  actions_taken counter,
+  PRIMARY KEY ((field_id, day))
+);
+
+-- App feed: denormalized, one partition per farmer.
+CREATE TABLE farm.feed_by_farmer (
+  farmer_id   uuid,
+  created_at  timeuuid,
+  field_id    uuid,
+  decision_id timeuuid,
+  title       text,
+  reason      text,
+  confidence  float,
+  status      text,                            -- new | accepted | rejected | snoozed
+  PRIMARY KEY (farmer_id, created_at)
+) WITH CLUSTERING ORDER BY (created_at DESC)
+  AND default_time_to_live = 7776000;         -- 90 days
+
+-- Weather per grid cell (about 0.1°), shared by all fields in the cell.
+CREATE TABLE farm.weather_by_cell (
+  grid_cell   text,
+  forecast_at timestamp,
+  hour        timestamp,
+  rain_mm float, temp_c float, humidity float, wind_kmh float,
+  PRIMARY KEY ((grid_cell), forecast_at, hour)
+) WITH CLUSTERING ORDER BY (forecast_at DESC, hour ASC)
+  AND default_time_to_live = 604800;          -- 7 days
+
+-- Cross-loop shared memory: outbreaks reported in a region this week.
+CREATE TABLE farm.outbreaks_by_region (
+  region_id   text,
+  week        text,                            -- '2026-W49'
+  reported_at timeuuid,
+  field_id    uuid,
+  pest        text,
+  confidence  float,
+  PRIMARY KEY ((region_id, week), reported_at)
+) WITH CLUSTERING ORDER BY (reported_at DESC)
+  AND default_time_to_live = 7776000;
+```
+
+### 4.2 Reference tables (low traffic)
+
+```sql
+CREATE TABLE farm.users (user_id uuid PRIMARY KEY, phone text, name text, role text, lang text, created_at timestamp);
+CREATE TABLE farm.users_by_phone (phone text PRIMARY KEY, user_id uuid);
+CREATE TABLE farm.farms_by_owner (owner_id uuid, farm_id uuid, name text, PRIMARY KEY (owner_id, farm_id));
+CREATE TABLE farm.fields_by_farm (farm_id uuid, field_id uuid, name text, crop text, boundary text, PRIMARY KEY (farm_id, field_id));
+CREATE TABLE farm.devices (device_id uuid PRIMARY KEY, field_id uuid, kind text, key_hash text, created_at timestamp);
+CREATE TABLE farm.device_status (device_id uuid PRIMARY KEY, last_seen timestamp, battery float, firmware text);
+CREATE TABLE farm.fields_by_cell (grid_cell text, field_id uuid, PRIMARY KEY (grid_cell, field_id));   -- weather fan-out (UC-4)
+CREATE TABLE farm.advised_farms (agronomist_id uuid, farm_id uuid, PRIMARY KEY (agronomist_id, farm_id));
+```
+
+### 4.3 Modeling rules
+
+- Every query names a full partition key. No `ALLOW FILTERING`, no secondary indexes or materialized views on hot paths; a new access pattern gets a new table written by the application.
+- Time series are bucketed (day, month, week) so no partition grows without bound.
+- Counters live in their own table (CQL does not allow mixing counter and normal columns). Counter updates are not idempotent: the driver must not retry them automatically on timeout. Counters are for dashboards, never billing.
+- Multi-table writes for one decision are sent concurrently, not as a logged batch. If a write fails, the loop retries the iteration; all non-counter writes are idempotent (same `decision_id`).
+
+## 5. Query catalog
+
+| # | Used by | Query | Partition | CL | Target p99 |
+| --- | --- | --- | --- | --- | --- |
+| Q1 | Ingest | `INSERT INTO sensor_readings (...) VALUES (...)` | device_id, day | LOCAL_QUORUM | < 3 ms |
+| Q2 | Ingest | `UPDATE device_status SET last_seen=?, battery=? WHERE device_id=?` | device_id | LOCAL_ONE | < 3 ms |
+| Q3 | Loop | `SELECT * FROM field_state WHERE field_id=?` | field_id | LOCAL_QUORUM | < 5 ms |
+| Q4 | Loop | `SELECT ts, metric, value FROM sensor_readings WHERE device_id=? AND day=? AND ts > ?` (today + yesterday, per device) | device_id, day | LOCAL_ONE | < 5 ms |
+| Q5 | Loop | `SELECT * FROM weather_by_cell WHERE grid_cell=? LIMIT 48` | grid_cell | LOCAL_ONE | < 5 ms |
+| Q6 | Loop | `UPDATE field_state SET ... WHERE field_id=?` | field_id | LOCAL_QUORUM | < 3 ms |
+| Q7 | Loop | `INSERT INTO decision_log (...)` | field_id, month | LOCAL_QUORUM | < 3 ms |
+| Q8 | Loop | `UPDATE field_counters SET evaluations = evaluations + 1 ... WHERE field_id=? AND day=?` | field_id, day | LOCAL_QUORUM | < 3 ms |
+| Q9 | Loop | `INSERT INTO feed_by_farmer (...)` | farmer_id | LOCAL_QUORUM | < 3 ms |
+| Q10 | Loop (pest) | `SELECT * FROM outbreaks_by_region WHERE region_id=? AND week=?` | region_id, week | LOCAL_ONE | < 5 ms |
+| Q11 | API | `SELECT * FROM feed_by_farmer WHERE farmer_id=? LIMIT 20` (paged) | farmer_id | LOCAL_ONE | < 5 ms |
+| Q12 | API | `UPDATE decision_log SET feedback=? WHERE field_id=? AND month=? AND decision_id=?` | field_id, month | LOCAL_QUORUM | < 3 ms |
+| Q13 | Weather fan-out | `SELECT field_id FROM fields_by_cell WHERE grid_cell=?` | grid_cell | LOCAL_ONE | < 5 ms |
+
+Driver settings: token-aware + shard-aware load balancing, prepared statements cached at startup, speculative execution for idempotent reads only (after 10 ms), per-request timeout 200 ms, connection pool per shard.
+
+## 6. Interfaces
+
+### 6.1 Device MQTT topics
+
+| Topic | Direction | QoS | Payload (CBOR or JSON) |
+| --- | --- | --- | --- |
+| `farm/{farm_id}/device/{device_id}/reading` | device → cloud | 1 | `{"ts": 1764633600, "m": {"soil_moisture": 18.2, "soil_temp": 27.1}, "bat": 3.71, "seq": 1042}` |
+| `farm/{farm_id}/device/{device_id}/command` | cloud → valve | 1 | `{"cmd_id": "<uuid>", "action": "open", "litres": 1200, "expires_at": 1764637200}` |
+| `farm/{farm_id}/device/{device_id}/ack` | valve → cloud | 1 | `{"cmd_id": "<uuid>", "status": "done", "litres_delivered": 1185}` |
+
+- Devices authenticate with per-device credentials (mTLS cert or key); the broker ACL lets a device publish only under its own topic.
+- De-duplication key: `(device_id, ts)`; `seq` detects gaps.
+- Gateways buffer up to 72 h of readings when offline and replay in order.
+- Commands carry `cmd_id` (idempotency) and `expires_at`; a valve ignores expired commands.
+
+### 6.2 REST API (v1)
+
+| Method | Path | Purpose | Roles |
+| --- | --- | --- | --- |
+| POST | `/v1/auth/otp` | Send OTP to phone | public |
+| POST | `/v1/auth/verify` | Verify OTP, return JWT (15 min) + refresh token | public |
+| GET / POST | `/v1/farms` | List / create farms | farmer, manager |
+| GET / POST | `/v1/farms/{farm_id}/fields` | List / create fields | farmer, manager |
+| PATCH | `/v1/fields/{field_id}` | Update crop, stage, thresholds, automation opt-in | farmer, manager |
+| POST | `/v1/fields/{field_id}/devices` | Pair a device (QR code) | farmer, manager |
+| GET | `/v1/fields/{field_id}/state` | Current state + last decision | farmer, manager, agronomist |
+| POST | `/v1/fields/{field_id}/readings` | Manual reading (no sensor) | farmer |
+| GET | `/v1/feed?cursor=` | Recommendations feed (paged, < 50 KB) | farmer, manager |
+| POST | `/v1/decisions/{decision_id}/feedback` | `{"action": "accept" \| "reject" \| "snooze", "note": "..."}` | farmer, manager |
+| POST | `/v1/decisions/{decision_id}/override` | Agronomist override with note | agronomist |
+| POST | `/v1/fields/{field_id}/photos` | Leaf photo → 202 + job id; result via push and `/v1/jobs/{id}` | farmer |
+| POST | `/v1/assistant/messages` | Q&A, streamed as Server-Sent Events | farmer, manager |
+| GET | `/v1/farms/{farm_id}/export` | Data export (NFR-11) | owner |
+| DELETE | `/v1/farms/{farm_id}` | Deletion request (NFR-11) | owner |
+
+Conventions: JSON, `snake_case`, ISO 8601 UTC timestamps, cursor pagination, `Idempotency-Key` header on POSTs, errors as `{"error": {"code": "...", "message": "..."}}`, gzip on responses.
+
+## 7. AI and model integration
+
+| Model | Type | Runs | Input | Output | Latency budget (p99) |
+| --- | --- | --- | --- | --- | --- |
+| Irrigation | Gradient-boosted trees → ONNX | In-process | Moisture series, crop stage, soil type, 72 h forecast | Action, litres, confidence | 20 ms |
+| Fertilizer | Rules + regression → ONNX | In-process | Crop stage, soil test, history | Product, amount, timing | 50 ms |
+| Yield | Regression → ONNX | Nightly batch | Season history, weather | Yield range, harvest window | n/a (batch) |
+| Pest/disease | Image classifier (e.g. MobileNet/EfficientNet) | GPU or CPU service | Leaf photo (≤ 1 MP) | Top-3 labels + confidence | 3 s |
+| Explanations + Q&A | LLM | External service | Decision + field context (retrieved from ScyllaDB) | Plain-language text | First token 1.5 s |
+
+- Models are trained offline; artifacts are versioned (`irrigation@1.3.0`) and loaded at engine start. `model_version` is stored with every decision.
+- Rollout: canary on 5% of fields per region (FR-18), compare acceptance rate and water use against the previous version for 7 days.
+- The LLM never issues device commands or changes decisions; it only explains them and answers questions. Its context is limited to the asking farmer's own fields.
+- Fallback: if a model fails or times out, the loop uses the rule-based baseline and marks the decision `fallback=true`.
+
+## 8. Capacity calculations
+
+All figures are planning estimates under the assumptions below; the Phase 2 and Phase 5 load tests replace them with measured numbers.
+
+### 8.1 Assumptions
+
+| Parameter | Launch | 12 months |
+| --- | --- | --- |
+| Active fields (loops) | 10,000 | 100,000 |
+| Devices per field | 3 | 3 |
+| Metrics per reading | 4 | 4 |
+| Reading interval | 60 s | 60 s |
+| Loop evaluations per field | 1 per minute (coalesced) | 1 per minute |
+| Share of evaluations that become decisions | 5% | 5% |
+| Stored row size (sensor) | ~100 B | ~100 B |
+| Stored row size (decision) | ~500 B | ~500 B |
+| Compression ratio (LZ4) | ~2.5× | ~2.5× |
+
+### 8.2 Write and read rates
+
+Sensor writes = fields × devices × metrics ÷ interval
+
+- Launch: 10,000 × 3 × 4 ÷ 60 = **2,000 rows/s**
+- 12 months: 100,000 × 3 × 4 ÷ 60 = **20,000 rows/s** (matches NFR-05), 3× burst = 60,000 rows/s
+
+Loop evaluations = fields ÷ 60 s
+
+- Launch: **167/s** · 12 months: **1,667/s**
+
+Per evaluation: 3 reads (Q3, Q4, Q5) + 2 writes (Q6, Q8); per decision another 2 writes (Q7, Q9).
+
+| Operation (12 months) | Calculation | Ops/s |
+| --- | --- | --- |
+| Sensor writes | 20,000 | 20,000 |
+| Loop reads | 1,667 × 3 | 5,000 |
+| Loop writes (every evaluation) | 1,667 × 2 | 3,333 |
+| Decision writes | 1,667 × 5% × 2 | 167 |
+| API reads (est.) | 20,000 daily users × 30 requests ÷ 86,400 × 5 peak factor | ~35 |
+| **Total client ops** | | **~28,500/s** (burst ~68,500/s) |
+
+Replica work (RF 3; reads at LOCAL_QUORUM touch 2 replicas, LOCAL_ONE touch 1):
+
+- Writes: (20,000 + 3,333 + 167) × 3 ≈ **70,500 replica writes/s**
+- Reads: ~5,035 × ~1.4 average ≈ **7,000 replica reads/s**
+- Total ≈ **77,500 replica ops/s** sustained (planned as 78,000)
+
+### 8.3 Cluster sizing
+
+Planning rule: ~5,000 replica ops/s per vCPU at p99 < 5 ms, CPU kept below 60% (conservative; to be measured).
+
+| | Launch | 12 months |
+| --- | --- | --- |
+| Replica ops/s | ~7,800 | ~78,000 |
+| vCPUs needed (÷ 5,000 ÷ 0.6) | ~3 | ~26 |
+| Proposed cluster | 3 nodes × 4 vCPU, 32 GB RAM | 3 nodes × 16 vCPU, 128 GB RAM (or 6 × 8) |
+
+Minimum is 3 nodes for RF 3. ScyllaDB pins one shard per vCPU, so the shard-aware driver matters more as cores grow.
+
+### 8.4 Storage
+
+Sensor data per day = rows/s × 86,400 × 100 B
+
+- Launch: 2,000 × 86,400 × 100 B = **17.3 GB/day**
+- 12 months: 20,000 × 86,400 × 100 B = **172.8 GB/day**
+
+| Dataset | Launch (90-day raw TTL) | 12 months (30-day raw TTL) |
+| --- | --- | --- |
+| Raw readings, 1 replica | 17.3 GB × 90 = 1.56 TB | 172.8 GB × 30 = 5.18 TB |
+| Hourly rollups, 2 years, 1 replica | 0.21 TB | 2.1 TB |
+| Decision log, 2 years, 1 replica | 167 × 5% × 86,400 × 500 B × 730 ≈ 0.26 TB | ≈ 2.6 TB |
+| **Total, 1 replica** | ~2.0 TB | ~9.9 TB |
+| × RF 3 | ~6.1 TB | ~29.6 TB |
+| ÷ 2.5 compression | **~2.4 TB on disk** | **~11.9 TB on disk** |
+| Per node (3 nodes) | ~0.8 TB | ~4 TB |
+| Disk to provision per node (≤ 50% full) | ≥ 1.6 TB NVMe | ≥ 8 TB NVMe (or 6 nodes × 4 TB) |
+
+**Finding:** keeping raw readings for 90 days at 100,000 fields would need ~15.6 TB per replica before compression. The plan is to cut raw retention to 30 days at scale and keep hourly rollups for 2 years. If every evaluation were logged instead of only decisions, the decision log would be 20× larger (~52 TB per replica over 2 years); §3.5 avoids this.
+
+### 8.5 Partition sizes
+
+| Table | Rows per partition | Size | Limit |
+| --- | --- | --- | --- |
+| sensor_readings (device, day) | 4 metrics × 1,440 min = 5,760 | ~0.6 MB | < 100 MB ✓ |
+| sensor_hourly (device, month) | 4 × 24 × 31 = 2,976 | ~0.4 MB | ✓ |
+| decision_log (field, month) | 1,440 × 31 × 5% ≈ 2,232 | ~1.1 MB | ✓ |
+| feed_by_farmer (farmer) | ≤ ~500 (90-day TTL) | < 0.5 MB | ✓ |
+| fields_by_cell (cell) | ~20–200 fields | small | ✓ |
+
+### 8.6 Engine sizing
+
+- Memory: 100,000 tasks × ~8 KB (task + cached state + channel) ≈ **0.8 GB** in total.
+- CPU: 1,667 evaluations/s × ~2 ms CPU (features + ONNX inference) ≈ **3.3 cores**. Plan 4 workers × 4 vCPU for headroom and failover.
+- In-flight DB requests (Little's law: L = λ × W): 28,500 ops/s × 0.003 s ≈ **86 concurrent requests** across the fleet. A per-worker semaphore of 256 permits is ample and caps damage during a slowdown.
+
+### 8.7 Loop latency budget (UC-1)
+
+| Step | p99 budget |
+| --- | --- |
+| Reading accepted by broker → wake delivered | 100 ms |
+| Reads Q3 + Q4 + Q5 (concurrent) | 5 ms |
+| Feature building + model | 25 ms |
+| Safety guard | 1 ms |
+| Writes Q6–Q9 (concurrent) | 3 ms |
+| Notification enqueued | 20 ms |
+| **Total** | **~155 ms** (target < 2 s; the rest is headroom for retries and queueing) |
+
+### 8.8 Other
+
+- Ingest bandwidth: 300,000 devices × ~150 B ÷ 60 s ≈ **0.75 MB/s**.
+- Weather API calls: ~5,000 grid cells × 1/hour ≈ **1.4 calls/s**.
+- Push notifications: at 5% decision rate, ~83/s at 12 months; severe-weather fan-out can reach 100,000 in < 60 s → notifier must sustain **≥ 1,700 sends/s** in bursts.
+
+## 9. Reliability and consistency
+
+| Concern | Approach |
+| --- | --- |
+| Node failure | RF 3 + LOCAL_QUORUM: reads and writes continue with one node down (NFR-07/08) |
+| Engine worker failure | Heartbeat expires in 10 s; fields re-hashed to other workers; timer guarantees every field runs within 15 min |
+| Duplicate readings | Primary key `(device_id, day), ts, metric` makes re-inserts overwrite identically |
+| Duplicate valve commands | `cmd_id` idempotency on device; `expires_at` on every command |
+| Counter retries | No automatic retry on counter timeouts; accept rare undercount |
+| Back-pressure | Bounded channels; semaphore on DB permits; ingest sheds to the MQTT broker's queue when Scylla p99 > 20 ms |
+| Clock skew | Server-side timestamps for decisions; device `ts` validated within ±10 min of receipt |
+| Data repair | Scylla Manager weekly repair; backups daily to object storage, restore tested monthly |
+
+## 10. Security
+
+- TLS 1.3 for all external traffic; mTLS or per-device keys for MQTT; encrypted node-to-node and client-to-node traffic in ScyllaDB.
+- JWT access tokens (15 min) + rotating refresh tokens; RBAC checked in an `axum` middleware for every route.
+- Tenant isolation: every query is scoped by IDs derived from the token, never from request bodies alone.
+- Secrets in a secret manager (no secrets in config files or images).
+- `cargo audit` and `cargo deny` in CI; container image scanning.
+- Audit: agronomist overrides and admin actions logged with actor and reason.
+
+## 11. Deployment and configuration
+
+| Environment | Purpose | ScyllaDB |
+| --- | --- | --- |
+| local | Developer machine via docker compose | 1 node |
+| staging | Integration and load tests | 3 nodes (same shape as prod, smaller) |
+| production | Live | 3+ nodes, RF 3 |
+
+- Services ship as containers; deployed with Helm on Kubernetes (or systemd on VMs if simpler for the team).
+- Config via environment variables with typed parsing at startup; startup fails fast on missing config.
+- Schema changes via versioned `.cql` migrations applied by a migration job before rollout; only additive changes in a single release.
+- Zero-downtime deploys: rolling updates for stateless services; engine workers drain their fields before stopping.
+
+## 12. Testing
+
+| Level | What | Tooling |
+| --- | --- | --- |
+| Unit | Feature builders, safety rules, scheduling hash | `cargo test`, `proptest` |
+| Integration | Services against a real ScyllaDB container | `testcontainers` |
+| Contract | REST and MQTT payloads | JSON schema tests, OpenAPI |
+| Model | Offline accuracy, bias by crop/region, regression on a fixed test set | Python training pipeline |
+| Load | p99 vs loop count at 1×, 2×, 10× | `farm-loadsim`, Grafana |
+| Chaos | Kill a Scylla node, kill an engine worker, broker restart during load | Scripts + game days |
+
+**Release gate:** load test at 2× current production loop count with DB p99 read < 5 ms / write < 3 ms and loop p99 < 2 s; p99 may not rise more than 20% versus the previous release.
+
+## 13. Monitoring and SLOs
+
+| SLO | Indicator | Objective |
+| --- | --- | --- |
+| Decision freshness | Reading → decision written, p99 | < 2 s, 99.5% of 5-min windows |
+| DB latency | Scylla read / write p99 per shard | < 5 ms / < 3 ms |
+| API latency | p95 per route | < 300 ms |
+| Availability | Successful API requests | 99.9% monthly |
+| Alert delivery | Severe weather alerts delivered | 100% within 60 s |
+
+Dashboards: Scylla Monitoring Stack (per-shard latency, compactions, hot partitions, cache hit rate), engine (loops owned per worker, iteration latency histogram, wake backlog, semaphore wait time, model latency, guard blocks), ingest (msgs/s, de-dup rate, write latency), API (RED metrics per route), notifier (sends/s, failures by channel).
+
+## 14. Open technical decisions
+
+- [ ] NATS JetStream vs Redpanda/Kafka for wake events (NATS assumed for simplicity)
+- [ ] Self-hosted ScyllaDB vs ScyllaDB Cloud
+- [x] Mobile framework: **React Native (Expo) + HeroUI Native** (decided 2026-12-02)
+- [ ] Image model hosting: CPU-only vs a small GPU pool
+- [ ] LLM provider and data-residency requirements
+- [ ] Reading interval per sensor type (60 s assumed; 5 min would cut sensor storage and write load by 5×)

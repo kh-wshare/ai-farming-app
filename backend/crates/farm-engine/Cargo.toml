@@ -1,0 +1,24 @@
+[package]
+name = "farm-engine"
+description = "Decision engine: scheduler + one async decision loop per field + safety guard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+farm-common.workspace = true
+farm-models.workspace = true
+farm-notify.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+futures.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+metrics.workspace = true
+async-nats.workspace = true
+
+[lints]
+workspace = true
