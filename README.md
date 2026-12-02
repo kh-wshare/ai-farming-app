@@ -59,11 +59,23 @@ mosquitto_pub -h localhost -t "farm/22222222-2222-2222-2222-222222222222/device/
 
 The engine logs a decision, and `GET /v1/feed?farmer_id=11111111-1111-1111-1111-111111111111` returns it.
 
-Load test: `SIM_FIELDS=1000 make loadsim`, then `make seed` again to register the simulated devices. Metrics are in Grafana at http://localhost:3000.
+Load test: `SIM_FIELDS=1000 make loadsim`, then `make seed` again to register the simulated devices. To restart the simulator on the same devices without seeding again, set `SIM_REUSE_DEVICES=1`. Metrics are in Grafana at http://localhost:3000.
 
 ## Checks
 
-`make test` runs what CI runs: Rust fmt, clippy, tests; web lint and build; mobile lint and type check.
+CI (`.github/workflows/ci.yml`) runs these jobs in parallel on every PR and every push to main. Each job must finish within 15 minutes.
+
+| Job | What | Locally |
+| --- | --- | --- |
+| Backend · fmt, clippy, unit tests | `cargo fmt --check`, clippy with warnings denied, `cargo test` | `make test` |
+| Backend · security audit | `cargo audit` | `cargo audit` in `backend/` |
+| Backend · integration tests | Store and API tests against ScyllaDB with `schema/` applied | `make up schema it` |
+| Backend · load test | loadsim → ingest → engine for 60 s with pass/fail gates | `make up schema loadtest` |
+| Web, Mobile | lint, type check, build or bundle | `make test` |
+
+Integration tests are marked `#[ignore]`, so a plain `cargo test` needs no database. They use fresh random ids, so they can run against your dev database.
+
+The CI load test is small: 200 fields, 400 devices, 400 readings/s. It fails if any reading is lost or rejected, if a field has no loop, if a loop errors, or if loop p99 is over 2 s. Its report, logs and metrics are uploaded as the `loadtest-report` artifact. The release gate at 2× the production loop count runs on staging (tech spec §12).
 
 ## Status
 
@@ -77,4 +89,4 @@ This is the Phase 1 scaffold. What works and what's next:
 | Web | HeroUI v3 dashboard shell with summary and review queue (sample data) | Live review queue, outbreaks, device health |
 | Mobile | Expo + HeroUI Native, 5 tabs, Home screen reading the feed with offline fallback | Remaining screens from the design canvas |
 
-Unit tests cover the safety guard, scheduler, baseline model, payload parsing and helpers. The schema and the services have not yet been run together against a live ScyllaDB in CI; add an integration job with a ScyllaDB service container as the next step.
+Unit tests cover the safety guard, scheduler, baseline model, payload parsing and helpers. Integration tests run the store's queries and the API routes against ScyllaDB with the real schema, and the CI load test runs ingest and the engine end to end.

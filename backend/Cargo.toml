@@ -49,3 +49,9 @@ unwrap_used = "warn"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Optimised like release but quicker to build, for the load test (scripts/loadtest.sh) in CI.
+[profile.loadtest]
+inherits = "release"
+lto = false
+codegen-units = 16

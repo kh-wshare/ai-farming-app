@@ -7,12 +7,21 @@ on:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Superseded PR runs are cancelled. Every push to main runs to the end, so main's status is
+  # always known.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+# Every job has a 15-minute limit: a PR's whole CI must finish in under 15 minutes, and the jobs
+# run in parallel.
 jobs:
   backend:
-    name: Backend (Rust)
+    name: Backend · fmt, clippy, unit tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: backend
@@ -27,14 +36,82 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
-      - name: Security audit
+
+  audit:
+    name: Backend · security audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2   # prebuilt binary: no 3-minute cargo install
+        with:
+          tool: cargo-audit
+      - run: cargo audit
+        working-directory: backend
+
+  integration:
+    name: Backend · integration tests (ScyllaDB)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      # Same containers as local development (docker-compose.yml); ScyllaDB boots while we compile.
+      - name: Start ScyllaDB
+        run: docker compose up -d scylla
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+      - name: Build tests
+        run: cargo test --workspace --no-run
+        working-directory: backend
+      - name: Wait for ScyllaDB and apply schema/
         run: |
-          cargo install cargo-audit --locked
-          cargo audit
+          docker compose up -d --wait scylla
+          scripts/migrate.sh local
+      - name: Integration tests
+        run: cargo test --workspace -- --ignored
+        working-directory: backend
+      - name: ScyllaDB logs
+        if: failure()
+        run: docker compose logs --tail 200 scylla
+
+  loadtest:
+    name: Backend · load test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Start ScyllaDB, MQTT and NATS
+        run: docker compose up -d scylla mqtt nats
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: backend
+      - name: Build services
+        run: cargo build --profile loadtest -p farm-ingest -p farm-engine -p farm-loadsim
+        working-directory: backend
+      - name: Wait for ScyllaDB and apply schema/
+        run: |
+          docker compose up -d --wait scylla mqtt nats
+          scripts/migrate.sh local
+      - name: Load test
+        run: scripts/loadtest.sh
+      - name: Upload report, logs and metrics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: loadtest-report
+          path: backend/target/loadtest-report
+          if-no-files-found: ignore
+      - name: Container logs
+        if: failure()
+        run: docker compose logs --tail 100 scylla mqtt nats
 
   web:
     name: Web dashboard
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: web
@@ -52,6 +129,7 @@ jobs:
   mobile:
     name: Mobile app
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: mobile
