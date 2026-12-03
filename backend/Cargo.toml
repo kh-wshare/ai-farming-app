@@ -37,8 +37,11 @@ metrics-exporter-prometheus = { version = "0.17", default-features = false, feat
 scylla = { version = "1", features = ["chrono-04"] }
 axum = "0.8"
 tower-http = { version = "0.6", features = ["trace", "cors", "compression-gzip"] }
-rumqttc = "0.24"
-async-nats = "0.42"
+# TLS off until MQTT TLS is configured (NFR-10): rumqttc's rustls feature still pins
+# rustls-webpki 0.102 (RUSTSEC-2026-0049/0098/0099/0104/0382) and the unmaintained
+# rustls-pemfile. When adding TLS, re-check `cargo audit` and pick use-rustls or use-native-tls.
+rumqttc = { version = "0.25", default-features = false }
+async-nats = "0.53"
 rand = "0.9"
 sha2 = "0.10"
 
