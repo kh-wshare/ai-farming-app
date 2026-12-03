@@ -106,6 +106,8 @@ mod tests {
             soil_moisture: Some(18.0),
             last_reading_at: Some(now - Duration::minutes(4)),
             last_decision: None,
+            last_decision_id: None,
+            hold: None,
             automation_enabled: true,
             auto_threshold: 0.85,
             max_litres_day: 4000.0,

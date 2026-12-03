@@ -1,10 +1,11 @@
 //! farm-api: REST + JSON for the mobile app and the agronomist dashboard (tech spec §6.2).
 //!
-//! Routes: health, sign-in (FR-01), farms, fields and devices (FR-02, FR-03), field state and
-//! the farmer feed. Every route except health and sign-in needs an access token. The remaining routes land in Phase 1–3; see
+//! Routes: health, sign-in (FR-01), farms, fields and devices (FR-02, FR-03), field state, the
+//! farmer feed and feedback on its advice (FR-10). Every route except health and sign-in needs an access token. The remaining routes land in Phase 1–3; see
 //! the Trello board.
 
 mod auth;
+mod decisions;
 mod error;
 mod farms;
 
@@ -66,6 +67,10 @@ fn router(state: AppState) -> Router {
     let signed_in = Router::new()
         .route("/v1/fields/{field_id}/state", get(field_state))
         .route("/v1/feed", get(feed))
+        .route(
+            "/v1/decisions/{decision_id}/feedback",
+            post(decisions::feedback),
+        )
         .route(
             "/v1/farms",
             get(farms::routes::list_farms).post(farms::routes::create_farm),
@@ -138,6 +143,7 @@ mod tests {
     use farm_common::{OtpDelivery, Secret, db::DecisionRecord};
     use http_body_util::BodyExt;
     use scylla::client::{session::Session, session_builder::SessionBuilder};
+    use scylla::value::CqlTimeuuid;
     use serde_json::{Value, json};
     use tower::ServiceExt;
 
@@ -276,6 +282,7 @@ mod tests {
                     title: "No watering needed".into(),
                     reason: "Rain expected".into(),
                     soil_moisture: Some(30.0),
+                    ends_hold: false,
                 },
                 Utc::now(),
             )
@@ -354,6 +361,206 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let (status, _) = call(&app, "GET", "/health", None, None).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    fn irrigate(field_id: Uuid, farmer_id: Uuid) -> DecisionRecord<'static> {
+        DecisionRecord {
+            field_id,
+            farmer_id: Some(farmer_id),
+            kind: "irrigate",
+            inputs_json: "{}".into(),
+            output_json: "{}".into(),
+            confidence: 0.9,
+            model_version: "it-1",
+            guard_result: "advise",
+            title: "Water now: 1200 L".into(),
+            reason: "Soil is dry".into(),
+            soil_moisture: Some(18.0),
+            ends_hold: false,
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ScyllaDB with the schema applied: run `make it`"]
+    async fn feedback_is_stored_and_holds_back_rejected_advice() {
+        let (app, state, raw) = app().await;
+        let (field_id, farmer_id) = (Uuid::new_v4(), Uuid::new_v4());
+        raw.query_unpaged(
+            "INSERT INTO field_state (field_id, farmer_id, crop, stage) VALUES (?, ?, 'rice', 'heading')",
+            (field_id, farmer_id),
+        )
+        .await
+        .expect("insert field_state");
+        let older = state
+            .store
+            .record_decision(&irrigate(field_id, farmer_id), Utc::now())
+            .await
+            .expect("older decision");
+        let latest = state
+            .store
+            .record_decision(&irrigate(field_id, farmer_id), Utc::now())
+            .await
+            .expect("latest decision");
+        let farmer = token(&state, farmer_id, Role::Farmer);
+        let uri = |id: Uuid| format!("/v1/decisions/{id}/feedback");
+        let answer = |action: &str| json!({ "action": action, "note": " field is flooded " });
+
+        // Only the farmer whose feed has the decision may answer it.
+        let stranger = token(&state, Uuid::new_v4(), Role::Farmer);
+        let (status, _) = call(
+            &app,
+            "POST",
+            &uri(latest),
+            Some(&stranger),
+            Some(answer("reject")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call(
+            &app,
+            "POST",
+            &uri(Uuid::new_v4()),
+            Some(&farmer),
+            Some(answer("reject")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "not a timeuuid");
+        let agronomist = token(&state, Uuid::new_v4(), Role::Agronomist);
+        let (status, _) = call(
+            &app,
+            "POST",
+            &uri(latest),
+            Some(&agronomist),
+            Some(answer("reject")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, body) = call(
+            &app,
+            "POST",
+            &uri(latest),
+            Some(&farmer),
+            Some(json!({ "action": "maybe" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+        // Rejecting the latest decision stores the answer and holds irrigation back. A retry
+        // with the same Idempotency-Key gets the same answer.
+        for _ in 0..2 {
+            let (status, body) = send(
+                &app,
+                "POST",
+                &uri(latest),
+                Some(&farmer),
+                Some(answer("reject")),
+                Some("k1"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["status"], "rejected");
+            assert!(body["hold_until"].is_string(), "{body}");
+        }
+        let (feedback, note, by): (Option<String>, Option<String>, Option<Uuid>) = raw
+            .query_unpaged(
+                "SELECT feedback, feedback_note, feedback_by FROM decision_log \
+                 WHERE field_id = ? AND month = ? AND decision_id = ?",
+                (
+                    field_id,
+                    farm_common::db::timeuuid_month(latest).expect("month"),
+                    CqlTimeuuid::from(latest),
+                ),
+            )
+            .await
+            .expect("select decision_log")
+            .into_rows_result()
+            .expect("rows")
+            .single_row()
+            .expect("one row");
+        assert_eq!(feedback.as_deref(), Some("reject"));
+        assert_eq!(note.as_deref(), Some("field is flooded"));
+        assert_eq!(by, Some(farmer_id));
+        let fs = state
+            .store
+            .field_state(field_id)
+            .await
+            .expect("read")
+            .expect("state");
+        let hold = fs.hold.expect("hold");
+        assert_eq!((hold.kind.as_str(), hold.repeat), ("irrigate", false));
+        let (_, body) = call(&app, "GET", "/v1/feed", Some(&farmer), None).await;
+        let status_of = |id: Uuid| {
+            body["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .find(|i| i["decision_id"] == id.to_string())
+                .map(|i| i["status"].clone())
+        };
+        assert_eq!(status_of(latest), Some(json!("rejected")));
+        assert_eq!(status_of(older), Some(json!("new")));
+        // The status keeps the feed row's TTL rather than outliving it.
+        let (ttl_title, ttl_status): (Option<i32>, Option<i32>) = raw
+            .query_unpaged(
+                "SELECT TTL(title), TTL(status) FROM feed_by_farmer WHERE farmer_id = ? AND created_at = ?",
+                (farmer_id, CqlTimeuuid::from(latest)),
+            )
+            .await
+            .expect("select ttl")
+            .into_rows_result()
+            .expect("rows")
+            .single_row()
+            .expect("one row");
+        let (title, status) = (
+            ttl_title.expect("title ttl"),
+            ttl_status.expect("status ttl"),
+        );
+        assert!(
+            status <= title + 1,
+            "status TTL {status} outlives the row ({title})"
+        );
+
+        // An answer to an older decision is stored but leaves the hold alone.
+        let (status, body) = call(
+            &app,
+            "POST",
+            &uri(older),
+            Some(&farmer),
+            Some(json!({ "action": "snooze" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["hold_until"], Value::Null);
+        let fs = state
+            .store
+            .field_state(field_id)
+            .await
+            .expect("read")
+            .expect("state");
+        assert_eq!(
+            fs.hold.map(|h| h.repeat),
+            Some(false),
+            "still the rejection's hold"
+        );
+
+        // Changing the answer to accept lifts the hold.
+        let (status, body) = call(
+            &app,
+            "POST",
+            &uri(latest),
+            Some(&farmer),
+            Some(json!({ "action": "accept" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "accepted");
+        let fs = state
+            .store
+            .field_state(field_id)
+            .await
+            .expect("read")
+            .expect("state");
+        assert_eq!(fs.hold, None);
     }
 
     #[tokio::test]

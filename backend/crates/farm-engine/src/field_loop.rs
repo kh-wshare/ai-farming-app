@@ -14,7 +14,7 @@ use chrono::{DateTime, Timelike, Utc};
 use farm_common::{
     Store,
     db::DecisionRecord,
-    model::{ForecastHour, Proposal, WakeReason},
+    model::{FieldState, ForecastHour, Proposal, WakeReason},
 };
 use farm_models::{Decide, DecisionInput};
 use farm_notify::Notifier;
@@ -100,6 +100,34 @@ fn coalesced_reason(batch: &[Wake]) -> WakeReason {
         WakeReason::Feedback
     } else {
         batch.first().map_or(WakeReason::Timer, |w| w.reason)
+    }
+}
+
+/// What becomes of a proposal.
+#[derive(Debug, PartialEq, Eq)]
+enum Outcome {
+    /// Recorded as a decision. `ends_hold`: the field's hold on this kind is removed.
+    Decide { ends_hold: bool },
+    /// No change: only counted.
+    Same,
+    /// The farmer rejected or snoozed this kind of advice and the hold is not over: only counted.
+    Held,
+}
+
+/// Only a change becomes a decision (tech spec §3.5), and a Feedback wake always does. Advice of a
+/// kind the farmer rejected or snoozed is held back until the hold ends (FR-10). A snoozed one is
+/// then given again even though it is no change; a rejected one only when the advice changes.
+fn outcome(state: &FieldState, kind: &str, reason: WakeReason, now: DateTime<Utc>) -> Outcome {
+    let hold = state.hold.as_ref().filter(|h| h.kind == kind);
+    match hold {
+        Some(h) if now < h.until => Outcome::Held,
+        Some(h) if h.repeat => Outcome::Decide { ends_hold: true },
+        _ if state.last_decision.as_deref() != Some(kind) || reason == WakeReason::Feedback => {
+            Outcome::Decide {
+                ends_hold: hold.is_some(),
+            }
+        }
+        _ => Outcome::Same,
     }
 }
 
@@ -219,12 +247,17 @@ async fn iterate(field_id: Uuid, reason: WakeReason, memory: &mut Memory, ctx: &
         }
     };
 
-    // Only a change becomes a decision; everything else is just counted (tech spec §3.5).
-    let changed = state.last_decision.as_deref() != Some(proposal.kind());
-    if !changed && reason != WakeReason::Feedback {
-        tokio::try_join!(store.count_evaluation(field_id, now), write_observed)?;
-        return Ok(());
-    }
+    // Everything that does not become a decision is just counted.
+    let ends_hold = match outcome(&state, proposal.kind(), reason, now) {
+        Outcome::Decide { ends_hold } => ends_hold,
+        held_or_same => {
+            if held_or_same == Outcome::Held {
+                metrics::counter!("advice_held_total").increment(1);
+            }
+            tokio::try_join!(store.count_evaluation(field_id, now), write_observed)?;
+            return Ok(());
+        }
+    };
 
     // Remember, then act: the command carries the decision's id.
     let automate = verdict == Verdict::Automate;
@@ -257,6 +290,7 @@ async fn iterate(field_id: Uuid, reason: WakeReason, memory: &mut Memory, ctx: &
         title: title.clone(),
         reason: reason_text.clone(),
         soil_moisture: state.soil_moisture,
+        ends_hold,
     };
     let (decision_id, ()) = tokio::try_join!(store.record_decision(&record, now), write_observed)?;
 
@@ -307,6 +341,77 @@ mod tests {
         assert_eq!(
             coalesced_reason(&[wake(WakeReason::Weather), wake(WakeReason::Data)]),
             WakeReason::Weather
+        );
+    }
+
+    fn field(last_decision: Option<&str>, hold: Option<(&str, i64, bool)>) -> FieldState {
+        let now = Utc::now();
+        FieldState {
+            field_id: Uuid::nil(),
+            farm_id: None,
+            farmer_id: None,
+            crop: "rice".into(),
+            stage: "tillering".into(),
+            grid_cell: String::new(),
+            soil_moisture: None,
+            last_reading_at: None,
+            last_decision: last_decision.map(Into::into),
+            last_decision_id: None,
+            hold: hold.map(|(kind, mins, repeat)| farm_common::model::Hold {
+                kind: kind.into(),
+                until: now + Duration::minutes(mins),
+                repeat,
+            }),
+            automation_enabled: false,
+            auto_threshold: 0.85,
+            max_litres_day: 0.0,
+            thresholds: Default::default(),
+        }
+    }
+
+    #[test]
+    fn only_a_change_or_feedback_becomes_a_decision() {
+        let (now, data) = (Utc::now(), WakeReason::Data);
+        let decide = Outcome::Decide { ends_hold: false };
+        let s = field(Some("wait"), None);
+        assert_eq!(outcome(&s, "irrigate", data, now), decide);
+        assert_eq!(outcome(&s, "wait", data, now), Outcome::Same);
+        assert_eq!(outcome(&s, "wait", WakeReason::Feedback, now), decide);
+        assert_eq!(outcome(&field(None, None), "wait", data, now), decide);
+    }
+
+    #[test]
+    fn held_advice_waits_for_the_hold_to_end() {
+        let (now, data) = (Utc::now(), WakeReason::Data);
+        let decide = Outcome::Decide { ends_hold: false };
+
+        // Rejected "irrigate", hold not over: not given again, even as a change or on feedback.
+        let rejected = field(Some("wait"), Some(("irrigate", 50, false)));
+        assert_eq!(outcome(&rejected, "irrigate", data, now), Outcome::Held);
+        assert_eq!(
+            outcome(&rejected, "irrigate", WakeReason::Feedback, now),
+            Outcome::Held
+        );
+        // Other advice is not held.
+        let rejected = field(Some("irrigate"), Some(("irrigate", 50, false)));
+        assert_eq!(outcome(&rejected, "wait", data, now), decide);
+
+        // Once a rejection's hold is over, the advice comes back only as a change.
+        let over = field(Some("irrigate"), Some(("irrigate", -1, false)));
+        assert_eq!(outcome(&over, "irrigate", data, now), Outcome::Same);
+        let over = field(Some("wait"), Some(("irrigate", -1, false)));
+        assert_eq!(
+            outcome(&over, "irrigate", data, now),
+            Outcome::Decide { ends_hold: true }
+        );
+
+        // A snooze's advice is given again when the hold ends, though it is no change.
+        let snoozed = field(Some("irrigate"), Some(("irrigate", 50, true)));
+        assert_eq!(outcome(&snoozed, "irrigate", data, now), Outcome::Held);
+        let snoozed = field(Some("irrigate"), Some(("irrigate", -1, true)));
+        assert_eq!(
+            outcome(&snoozed, "irrigate", data, now),
+            Outcome::Decide { ends_hold: true }
         );
     }
 
@@ -515,6 +620,80 @@ mod tests {
         assert_eq!(state.soil_moisture, Some(30.0));
         assert_eq!(memory.moisture_newest_first(), vec![30.0, 18.0, 22.0]);
         assert_eq!(store.feed(farmer_id, 5).await.expect("feed").len(), 2);
+    }
+
+    /// Snoozed advice is held back, then given again once the snooze is over (FR-10).
+    #[tokio::test]
+    #[ignore = "needs ScyllaDB with the schema applied: run `make it`"]
+    async fn snoozed_advice_comes_back_when_the_hold_ends() {
+        use farm_common::{
+            db::{Feedback, HoldChange},
+            model::Hold,
+        };
+
+        let f = Seeded::new(&test_config(false), false, None, &[(50, 22.0), (20, 18.0)]).await;
+        let (store, field_id, farmer_id) = (f.store.clone(), f.field_id, f.farmer_id);
+        let ctx = f.ctx(None);
+        let mut memory = Memory::default();
+        iterate(field_id, WakeReason::Data, &mut memory, &ctx)
+            .await
+            .expect("iterate");
+        let feed = store.feed(farmer_id, 5).await.expect("feed");
+        assert_eq!(feed.len(), 1, "irrigate");
+
+        async fn snooze(store: &Store, farmer_id: Uuid, decision_id: Uuid, until: DateTime<Utc>) {
+            let decision = store
+                .answerable_decision(farmer_id, decision_id)
+                .await
+                .expect("read")
+                .expect("the farmer's decision");
+            assert_eq!(decision.kind, "irrigate");
+            let answer = Feedback {
+                action: "snooze",
+                status: "snoozed",
+                note: None,
+                by: farmer_id,
+                at: Utc::now(),
+            };
+            let hold = HoldChange::Set(Hold {
+                kind: "irrigate".into(),
+                until,
+                repeat: true,
+            });
+            store
+                .record_feedback(&decision, &answer, &hold)
+                .await
+                .expect("record_feedback");
+        }
+        let first = feed[0].decision_id;
+
+        // Held: not even a Feedback wake gives it again.
+        snooze(&store, farmer_id, first, Utc::now() + Duration::hours(2)).await;
+        iterate(field_id, WakeReason::Feedback, &mut memory, &ctx)
+            .await
+            .expect("iterate");
+        let feed = store.feed(farmer_id, 5).await.expect("feed");
+        assert_eq!(feed.len(), 1, "held back");
+        assert_eq!(feed[0].status, "snoozed");
+
+        // The snooze is over: the same advice again, and the hold is gone.
+        snooze(&store, farmer_id, first, Utc::now() - Duration::minutes(1)).await;
+        iterate(field_id, WakeReason::Timer, &mut memory, &ctx)
+            .await
+            .expect("iterate");
+        let feed = store.feed(farmer_id, 5).await.expect("feed");
+        assert_eq!(feed.len(), 2, "given again");
+        assert_eq!(
+            (feed[0].title.as_str(), feed[0].status.as_str()),
+            ("Water now: 1100 L", "new")
+        );
+        let state = store
+            .field_state(field_id)
+            .await
+            .expect("read")
+            .expect("state");
+        assert_eq!(state.hold, None);
+        assert_eq!(state.last_decision_id, Some(feed[0].decision_id));
     }
 
     /// Automation on: a command only when the field has a valve. Needs MQTT too.

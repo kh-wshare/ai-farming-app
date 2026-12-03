@@ -53,6 +53,9 @@ export type FieldState = {
   soil_moisture: number | null;
   last_reading_at: string | null;
   last_decision: string | null;
+  last_decision_id?: string | null;
+  /** Advice held back after the farmer rejected (12 h) or snoozed (2 h) it. */
+  hold?: { kind: string; until: string; repeat: boolean } | null;
   automation_enabled: boolean;
   /** Confidence (0–1) that automatic watering needs (FR-11). */
   auto_threshold: number;
@@ -165,7 +168,7 @@ export const api = {
   fieldState: (fieldId: string) =>
     request<FieldState>("GET", `/v1/fields/${encodeURIComponent(fieldId)}/state`),
 
-  /** FR-10. Not served by farm-api yet: until it is, answers fail and Home says so. */
+  /** FR-10. Rejecting or snoozing the field's latest advice holds it back for a while. */
   feedback: (
     decisionId: string,
     action: FeedbackAction,
