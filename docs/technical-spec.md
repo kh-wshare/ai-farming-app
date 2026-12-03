@@ -164,6 +164,17 @@ Each iteration is an **evaluation**. When an evaluation produces a new recommend
 | No spraying in rain/wind | Rain > 0 or wind > 15 km/h in next 6 h | Block spray advice |
 | Confidence floor | Automation only if `confidence ≥ field.auto_threshold` (default 0.85) | Advise only |
 | Opt-in | Automation only if `field.automation_enabled` | Advise only |
+| Valve present | Automation only if the field has a valve (`devices_by_field.kind = 'valve'`) | Advise only (`no_valve`) |
+
+### 3.7 Valve commands (FR-11)
+
+When the guard allows automation, the loop records the decision and then sends a command to the field's valve with `cmd_id` = `decision_id`, so one decision waters at most once (§6.1).
+
+- The command is stored in `valve_commands` as `sent`, then published on `.../command` with `expires_at` = now + 1 h.
+- No ack: the same command is sent again every 15 s. After 60 s with no ack the command is marked `no_ack` and the farmer is alerted. The engine keeps listening until `expires_at`, so a late `done` is still recorded.
+- `done`: the delivered litres (or the litres asked, if the valve does not measure) are added to `field_counters.water_litres`, which the daily water cap reads, and `actions_taken` goes up by one.
+- `failed` or `expired`: recorded, and the farmer is alerted. Partial deliveries still count towards the cap.
+- Every engine worker subscribes to all acks (`farm/+/device/+/ack`) and handles only the commands it sent; an ack from a device other than the one commanded is ignored. Pending commands live in the worker's memory, so a restart mid-command leaves its row `sent`.
 
 ## 4. Data model (CQL)
 
@@ -312,6 +323,9 @@ CREATE TABLE farm.device_status (device_id uuid PRIMARY KEY, last_seen timestamp
 CREATE TABLE farm.fields_by_cell (grid_cell text, field_id uuid, PRIMARY KEY (grid_cell, field_id));   -- weather fan-out (UC-4)
 CREATE TABLE farm.weather_cells (shard int, grid_cell text, PRIMARY KEY (shard, grid_cell));          -- cells the weather puller pulls; 16 shards
 CREATE TABLE farm.advised_farms (agronomist_id uuid, farm_id uuid, PRIMARY KEY (agronomist_id, farm_id));
+CREATE TABLE farm.valve_commands (field_id uuid, month text, cmd_id timeuuid, device_id uuid, litres float, status text,
+  attempts int, sent_at timestamp, expires_at timestamp, acked_at timestamp, litres_delivered float,
+  PRIMARY KEY ((field_id, month), cmd_id)) WITH CLUSTERING ORDER BY (cmd_id DESC);          -- FR-11, TTL 2 years
 ```
 
 ### 4.3 Modeling rules
@@ -341,6 +355,8 @@ CREATE TABLE farm.advised_farms (agronomist_id uuid, farm_id uuid, PRIMARY KEY (
 | Q14 | Weather puller | `SELECT grid_cell FROM weather_cells WHERE shard=?` (16 shards, hourly) | shard | LOCAL_ONE | < 5 ms |
 | Q15 | Loop (hourly) | `SELECT device_id, kind FROM devices_by_field WHERE field_id=?` and `SELECT area_ha FROM fields_by_farm WHERE farm_id=? AND field_id=?` | field_id / farm_id | LOCAL_ONE | < 5 ms |
 | Q16 | Loop | `SELECT water_litres FROM field_counters WHERE field_id=? AND day=?` (daily water cap) | field_id, day | LOCAL_QUORUM | < 5 ms |
+| Q17 | Valve path | `INSERT INTO valve_commands (...)`, then `UPDATE valve_commands SET status=?, ... WHERE field_id=? AND month=? AND cmd_id=?` on ack or timeout | field_id, month | LOCAL_QUORUM | < 3 ms |
+| Q18 | Valve path | `UPDATE field_counters SET water_litres = water_litres + ?, actions_taken = actions_taken + 1 ...` on `done`; `alerts_sent + 1` on an alert | field_id, day | LOCAL_QUORUM | < 3 ms |
 
 Driver settings: token-aware + shard-aware load balancing, prepared statements cached at startup, speculative execution for idempotent reads only (after 10 ms), per-request timeout 200 ms, connection pool per shard.
 
