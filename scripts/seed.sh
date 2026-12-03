@@ -12,10 +12,19 @@ $CQLSH < scripts/seed.cql
 CSV="${SIM_DEVICES_FILE:-backend/sim-devices.csv}"
 if [[ -f "$CSV" ]]; then
   echo "→ simulated devices from $CSV"
+  # Columns: farm_id,field_id,device_id[,kind]. A field's valve comes after its sensors, so the
+  # UPDATE that turns automation on lands after the field_state INSERT. Simulated readings all fall
+  # in one 15-minute bucket during a short run, which caps the model's confidence at 0.78, so
+  # fields with a valve get a 0.7 opt-in threshold to exercise the command path.
   awk -F, '{
-    printf "INSERT INTO farm.devices (device_id, field_id, kind) VALUES (%s, %s, '"'"'soil'"'"');\n", $3, $2;
-    printf "INSERT INTO farm.devices_by_field (field_id, device_id, kind) VALUES (%s, %s, '"'"'soil'"'"');\n", $2, $3;
-    printf "INSERT INTO farm.field_state (field_id, farm_id, crop, stage, grid_cell, automation_enabled, auto_threshold, max_litres_day) VALUES (%s, %s, '"'"'rice'"'"', '"'"'tillering'"'"', '"'"'cell-sim'"'"', false, 0.85, 4000);\n", $2, $1;
+    kind = ($4 == "" ? "soil" : $4);
+    printf "INSERT INTO farm.devices (device_id, field_id, kind) VALUES (%s, %s, '"'"'%s'"'"');\n", $3, $2, kind;
+    printf "INSERT INTO farm.devices_by_field (field_id, device_id, kind) VALUES (%s, %s, '"'"'%s'"'"');\n", $2, $3, kind;
+    if (kind == "soil") {
+      printf "INSERT INTO farm.field_state (field_id, farm_id, crop, stage, grid_cell, automation_enabled, auto_threshold, max_litres_day) VALUES (%s, %s, '"'"'rice'"'"', '"'"'tillering'"'"', '"'"'cell-sim'"'"', false, 0.85, 4000);\n", $2, $1;
+    } else if (kind == "valve") {
+      printf "UPDATE farm.field_state SET automation_enabled = true, auto_threshold = 0.7 WHERE field_id = %s;\n", $2;
+    }
   }' "$CSV" | $CQLSH
 fi
 echo "✓ seed done"
