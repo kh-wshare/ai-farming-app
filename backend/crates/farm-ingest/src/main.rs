@@ -1,6 +1,10 @@
 //! farm-ingest: subscribes to device readings over MQTT, stores them, and wakes the field's loop.
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
@@ -10,10 +14,18 @@ use farm_common::{
     telemetry,
 };
 use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 /// Readings more than this far from server time are rejected (tech spec §9, clock skew).
 const MAX_SKEW_SECS: i64 = 600;
+/// Readings handled at once. Each one waits on ScyllaDB and NATS, so handling them one by one
+/// caps an instance at a few hundred readings a second; when all slots are busy the MQTT loop
+/// stops reading and the broker holds the rest.
+const IN_FLIGHT: usize = 512;
+
+/// device_id -> field_id; devices rarely move, so a process-local cache is enough for v0.
+type DeviceFields = Arc<Mutex<HashMap<Uuid, Uuid>>>;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -42,8 +54,8 @@ async fn main() -> Result<()> {
         .await?;
     tracing::info!(host = %cfg.mqtt_host, port = cfg.mqtt_port, "ingest ready");
 
-    // device_id -> field_id; devices rarely move, so a process-local cache is enough for v0.
-    let mut device_fields: HashMap<Uuid, Uuid> = HashMap::new();
+    let device_fields = DeviceFields::default();
+    let slots = Arc::new(Semaphore::new(IN_FLIGHT));
 
     loop {
         let event = match events.poll().await {
@@ -58,20 +70,25 @@ async fn main() -> Result<()> {
             continue;
         };
 
-        match handle(&store, &nats, &mut device_fields, &p.topic, &p.payload).await {
-            Ok(()) => metrics::counter!("readings_accepted_total").increment(1),
-            Err(e) => {
-                metrics::counter!("readings_rejected_total").increment(1);
-                tracing::debug!(topic = %p.topic, error = %e, "reading rejected");
+        let slot = slots.clone().acquire_owned().await?;
+        let (store, nats, device_fields) = (store.clone(), nats.clone(), device_fields.clone());
+        tokio::spawn(async move {
+            match handle(&store, &nats, &device_fields, &p.topic, &p.payload).await {
+                Ok(()) => metrics::counter!("readings_accepted_total").increment(1),
+                Err(e) => {
+                    metrics::counter!("readings_rejected_total").increment(1);
+                    tracing::debug!(topic = %p.topic, error = %e, "reading rejected");
+                }
             }
-        }
+            drop(slot);
+        });
     }
 }
 
 async fn handle(
     store: &Store,
     nats: &async_nats::Client,
-    device_fields: &mut HashMap<Uuid, Uuid>,
+    device_fields: &DeviceFields,
     topic: &str,
     payload: &[u8],
 ) -> Result<()> {
@@ -84,13 +101,14 @@ async fn handle(
         .insert_reading(device_id, ts, &reading.m, reading.bat)
         .await?;
 
-    let field_id = match device_fields.get(&device_id) {
-        Some(f) => *f,
+    let cached = cache(device_fields).get(&device_id).copied();
+    let field_id = match cached {
+        Some(f) => f,
         None => {
             let Some(f) = store.device_field(device_id).await? else {
                 bail!("unknown device {device_id}")
             };
-            device_fields.insert(device_id, f);
+            cache(device_fields).insert(device_id, f);
             f
         }
     };
@@ -105,6 +123,11 @@ async fn handle(
     )
     .await?;
     Ok(())
+}
+
+/// The cache, even if a handler panicked while holding it (the map is never left half-written).
+fn cache(m: &DeviceFields) -> std::sync::MutexGuard<'_, HashMap<Uuid, Uuid>> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// `farm/{farm_id}/device/{device_id}/reading` → device_id
