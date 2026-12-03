@@ -98,6 +98,7 @@ mod tests {
     fn state(now: DateTime<Utc>) -> FieldState {
         FieldState {
             field_id: Default::default(),
+            farm_id: None,
             farmer_id: None,
             crop: "rice".into(),
             stage: "tillering".into(),

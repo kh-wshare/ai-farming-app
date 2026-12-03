@@ -10,6 +10,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FieldState {
     pub field_id: Uuid,
+    pub farm_id: Option<Uuid>,
     pub farmer_id: Option<Uuid>,
     pub crop: String,
     pub stage: String,

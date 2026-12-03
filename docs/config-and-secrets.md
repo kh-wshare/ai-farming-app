@@ -20,7 +20,7 @@ How the services are configured in each environment, and how staging and product
   | `local` (default) | Default to the docker-compose services on `127.0.0.1` | Optional (local containers run without auth) |
   | `staging`, `production` | Must be set; no defaults | Required for ScyllaDB and for each broker the service uses |
 
-- A service is only asked for the brokers it uses. `farm-api` needs only ScyllaDB. `farm-engine` needs ScyllaDB and NATS. `farm-ingest` needs ScyllaDB, MQTT and NATS.
+- A service is only asked for the brokers it uses. `farm-api` needs only ScyllaDB, plus its own `JWT_SECRET`. `farm-engine` needs ScyllaDB and NATS. `farm-ingest` needs ScyllaDB, MQTT and NATS.
 - Secrets are held in a `Secret` type whose debug output is `[redacted]`. Logging a `Config` or an error never prints one.
 
 Locally: `cp .env.example .env`. The `make` targets load `.env` automatically.
@@ -42,6 +42,8 @@ Locally: `cp .env.example .env`. The `make` targets load `.env` automatically.
 | `NATS_URL` | ingest, engine | `nats://127.0.0.1:4222` | Required |
 | `NATS_CREDS_FILE` 🔒 | ingest, engine | none | Required. NATS `.creds` file (user JWT + NKey seed) |
 | `HTTP_ADDR` | api | `0.0.0.0:8080` | Same |
+| `JWT_SECRET_FILE` 🔒 | api | none: a random key per start | Required. At least 32 bytes (`openssl rand -base64 48`). Signs access tokens and keys sign-in code hashes; rotating it signs everyone out at their next request |
+| `OTP_DELIVERY` | api | `log` | `log` in staging (codes in the API log), `disabled` in production until the SMS gateway lands (`log` is refused there) |
 | `METRICS_ADDR` | all | `0.0.0.0:9100` | Same |
 | `WORKER_ID` | engine | `engine-0` | Required. Use the pod name |
 | `WORKERS` | engine | `WORKER_ID` | Required. Must include `WORKER_ID` |

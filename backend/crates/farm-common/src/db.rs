@@ -11,8 +11,9 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use scylla::{
     client::{session::Session, session_builder::SessionBuilder},
+    response::query_result::QueryResult,
     statement::{Consistency, prepared::PreparedStatement},
-    value::CqlTimeuuid,
+    value::{CqlTimeuuid, CqlValue, Row},
 };
 use uuid::Uuid;
 
@@ -84,7 +85,7 @@ impl Store {
         let t = cfg.db_timeout;
         let q = Statements {
             get_field_state: prepare(&session, t, Consistency::LocalQuorum, true,
-                "SELECT field_id, farmer_id, crop, stage, grid_cell, soil_moisture, last_reading_at, \
+                "SELECT field_id, farm_id, farmer_id, crop, stage, grid_cell, soil_moisture, last_reading_at, \
                  last_decision, automation_enabled, auto_threshold, max_litres_day, thresholds \
                  FROM field_state WHERE field_id = ?").await?,
             update_field_decision: prepare(&session, t, Consistency::LocalQuorum, true,
@@ -118,10 +119,16 @@ impl Store {
         })
     }
 
+    /// The session, for a service that prepares statements of its own (farm-api's sign-in).
+    pub fn session(&self) -> &Arc<Session> {
+        &self.session
+    }
+
     /// Q3: the loop's working memory.
     pub async fn field_state(&self, field_id: Uuid) -> Result<Option<FieldState>> {
         type Row = (
             Uuid,
+            Option<Uuid>,
             Option<Uuid>,
             Option<String>,
             Option<String>,
@@ -144,17 +151,18 @@ impl Store {
         };
         Ok(Some(FieldState {
             field_id: r.0,
-            farmer_id: r.1,
-            crop: r.2.unwrap_or_default(),
-            stage: r.3.unwrap_or_default(),
-            grid_cell: r.4.unwrap_or_default(),
-            soil_moisture: r.5,
-            last_reading_at: r.6,
-            last_decision: r.7,
-            automation_enabled: r.8.unwrap_or(false),
-            auto_threshold: r.9.unwrap_or(0.85),
-            max_litres_day: r.10.unwrap_or(0.0),
-            thresholds: r.11.unwrap_or_default(),
+            farm_id: r.1,
+            farmer_id: r.2,
+            crop: r.3.unwrap_or_default(),
+            stage: r.4.unwrap_or_default(),
+            grid_cell: r.5.unwrap_or_default(),
+            soil_moisture: r.6,
+            last_reading_at: r.7,
+            last_decision: r.8,
+            automation_enabled: r.9.unwrap_or(false),
+            auto_threshold: r.10.unwrap_or(0.85),
+            max_litres_day: r.11.unwrap_or(0.0),
+            thresholds: r.12.unwrap_or_default(),
         }))
     }
 
@@ -291,7 +299,9 @@ impl Store {
     }
 }
 
-async fn prepare(
+/// Prepares `cql` with the given consistency, the configured timeout and the retry policy's
+/// idempotency flag. Every service prepares its statements this way, once at startup.
+pub async fn prepare(
     session: &Session,
     timeout: Duration,
     consistency: Consistency,
@@ -306,6 +316,22 @@ async fn prepare(
     ps.set_request_timeout(Some(timeout));
     ps.set_is_idempotent(idempotent);
     Ok(ps)
+}
+
+/// Whether a lightweight transaction (`… IF …`) was applied. ScyllaDB returns `[applied]` plus a
+/// varying set of the row's columns, so the row is read untyped.
+pub fn lwt_applied(result: QueryResult) -> Result<bool> {
+    let rows = result.into_rows_result()?;
+    let row: Row = rows.first_row().context("empty LWT result")?;
+    let at = rows
+        .column_specs()
+        .iter()
+        .position(|c| c.name() == "[applied]")
+        .context("LWT result has no [applied] column")?;
+    Ok(matches!(
+        row.columns.get(at),
+        Some(Some(CqlValue::Boolean(true)))
+    ))
 }
 
 /// `'2026-12'` style bucket used by `decision_log`.

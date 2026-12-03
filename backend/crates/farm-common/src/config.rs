@@ -230,6 +230,80 @@ impl WorkerConfig {
     }
 }
 
+/// How sign-in codes reach the farmer (FR-01).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OtpDelivery {
+    /// Write the code to farm-api's log. Local and staging only: never in production.
+    Log,
+    /// No delivery: `POST /v1/auth/otp` answers 503. The production setting until the SMS
+    /// gateway (FR-12) is added.
+    Disabled,
+}
+
+impl FromStr for OtpDelivery {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "log" => Ok(Self::Log),
+            "disabled" => Ok(Self::Disabled),
+            other => Err(format!("expected log or disabled, got {other:?}")),
+        }
+    }
+}
+
+/// farm-api's sign-in settings. Kept apart from [`Config`] because only the API needs them.
+#[derive(Debug, Clone)]
+pub struct AuthConfig {
+    /// `JWT_SECRET[_FILE]`: HMAC key for access tokens and sign-in code hashes, at least 32
+    /// bytes. Required outside local. Unset locally: farm-api makes a random key at startup,
+    /// so tokens stop working when it restarts.
+    pub jwt_secret: Option<Secret>,
+    /// `OTP_DELIVERY`: `log` (default locally and in staging) or `disabled` (default in
+    /// production, where `log` is refused).
+    pub otp_delivery: OtpDelivery,
+}
+
+/// Shortest accepted `JWT_SECRET`, in bytes (HS256 wants a key at least as long as its hash).
+pub const MIN_JWT_SECRET_LEN: usize = 32;
+
+impl AuthConfig {
+    pub fn from_env() -> Result<Self> {
+        Self::from_lookup(env_lookup)
+    }
+
+    /// Same as [`AuthConfig::from_env`], reading variables through `lookup`.
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let mut r = Reader::new(&lookup);
+        let jwt_secret = r.secret("JWT_SECRET");
+        match &jwt_secret {
+            Some(s) if s.expose().len() < MIN_JWT_SECRET_LEN => r.fail(format!(
+                "JWT_SECRET must be at least {MIN_JWT_SECRET_LEN} bytes (e.g. `openssl rand -base64 48`)"
+            )),
+            None if r.strict => r.fail(format!(
+                "JWT_SECRET is required when APP_ENV={}: set JWT_SECRET_FILE",
+                r.env
+            )),
+            _ => {}
+        }
+        let production = r.env == AppEnv::Production;
+        let default = if production {
+            OtpDelivery::Disabled
+        } else {
+            OtpDelivery::Log
+        };
+        let otp_delivery = r.parse("OTP_DELIVERY", default);
+        if production && otp_delivery == OtpDelivery::Log {
+            r.fail("OTP_DELIVERY=log would write sign-in codes to production logs".into());
+        }
+        r.finish()?;
+        Ok(Self {
+            jwt_secret,
+            otp_delivery,
+        })
+    }
+}
+
 /// How farm-migrate creates the keyspace. Kept apart from [`Config`] because only the
 /// migration runner needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -675,6 +749,58 @@ mod tests {
         ] {
             assert!(msg.contains(expected), "{expected} missing from: {msg}");
         }
+    }
+
+    #[test]
+    fn auth_runs_locally_without_a_secret_and_logs_codes() {
+        let cfg = AuthConfig::from_lookup(lookup(&[])).expect("local defaults");
+        assert!(cfg.jwt_secret.is_none());
+        assert_eq!(cfg.otp_delivery, OtpDelivery::Log);
+    }
+
+    #[test]
+    fn auth_requires_a_long_secret_outside_local() {
+        let msg = format!(
+            "{:#}",
+            AuthConfig::from_lookup(lookup(&[("APP_ENV", "staging")])).expect_err("required")
+        );
+        assert!(msg.contains("JWT_SECRET is required"), "{msg}");
+
+        let msg = format!(
+            "{:#}",
+            AuthConfig::from_lookup(lookup(&[("JWT_SECRET", "short-s3cret")])).expect_err("short")
+        );
+        assert!(msg.contains("at least 32 bytes"), "{msg}");
+        assert!(!msg.contains("short-s3cret"), "secret leaked: {msg}");
+    }
+
+    #[test]
+    fn production_never_logs_sign_in_codes() {
+        let secret = TempFile::new(&"k".repeat(48));
+        let cfg = AuthConfig::from_lookup(lookup(&[
+            ("APP_ENV", "production"),
+            ("JWT_SECRET_FILE", secret.path()),
+        ]))
+        .expect("valid");
+        assert_eq!(cfg.otp_delivery, OtpDelivery::Disabled);
+        assert_eq!(cfg.jwt_secret.expect("secret").expose().len(), 48);
+
+        let msg = format!(
+            "{:#}",
+            AuthConfig::from_lookup(lookup(&[
+                ("APP_ENV", "production"),
+                ("JWT_SECRET_FILE", secret.path()),
+                ("OTP_DELIVERY", "log"),
+            ]))
+            .expect_err("log refused")
+        );
+        assert!(msg.contains("OTP_DELIVERY=log"), "{msg}");
+
+        let msg = format!(
+            "{:#}",
+            AuthConfig::from_lookup(lookup(&[("OTP_DELIVERY", "sms")])).expect_err("unknown")
+        );
+        assert!(msg.contains("OTP_DELIVERY"), "{msg}");
     }
 
     #[test]
