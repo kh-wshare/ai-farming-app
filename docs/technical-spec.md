@@ -154,6 +154,16 @@ Each loop keeps its last 24 h of soil moisture in process memory, one point per 
 
 Each iteration is an **evaluation**. When an evaluation produces a new recommendation, an alert, a device command or a safety block, it is a **decision**: it is written to `decision_log` in full (NFR-12). Evaluations with no change are only counted (`field_counters.evaluations`). This keeps the decision log about 20× smaller (see §8.4).
 
+**Farmer feedback (FR-10).** `POST /v1/decisions/{decision_id}/feedback` stores the answer with the decision (Q12: `feedback`, `feedback_note`, `feedback_by`, `feedback_at`) and sets the feed item's status. Answering the field's latest decision also changes its hold (`field_state.hold_kind`, `hold_until`, `hold_repeat`):
+
+| Answer | Hold | When the advice comes back |
+| --- | --- | --- |
+| reject | that kind of advice, 12 h | only when the advice changes after the hold ends |
+| snooze | that kind of advice, 2 h | when the hold ends, if the model still proposes it |
+| accept | lifts a hold on that kind | — |
+
+While a hold is on, the loop counts a proposal of that kind as an evaluation and does not record it, notify or command a valve, even on a Feedback wake. An answer to an older decision is stored but leaves the hold alone. A decision's `month` is taken from its timeuuid, so the API finds the decision's partition from the id alone.
+
 ### 3.6 Safety guard rules (v1)
 
 | Rule | Check | On fail |
@@ -209,7 +219,10 @@ CREATE TABLE farm.field_state (
   auto_threshold     float,
   max_litres_day     float,
   thresholds         map<text, float>,
-  model_version      text
+  model_version      text,
+  hold_kind          text,          -- advice held back after reject / snooze (§3.5, V006)
+  hold_until         timestamp,
+  hold_repeat        boolean        -- snooze: give the advice again when the hold ends
 );
 
 -- Raw sensor time series. Day bucket bounds partition size (§8.5).
@@ -258,6 +271,9 @@ CREATE TABLE farm.decision_log (
   model_version text,
   guard_result  text,
   feedback      text,                          -- accept | reject | snooze (set later)
+  feedback_note text,                          -- the farmer's note, at most 500 characters (V006)
+  feedback_by   uuid,
+  feedback_at   timestamp,
   PRIMARY KEY ((field_id, month), decision_id)
 ) WITH CLUSTERING ORDER BY (decision_id DESC)
   AND default_time_to_live = 63072000;        -- 2 years
@@ -350,7 +366,7 @@ CREATE TABLE farm.valve_commands (field_id uuid, month text, cmd_id timeuuid, de
 | Q9 | Loop | `INSERT INTO feed_by_farmer (...)` | farmer_id | LOCAL_QUORUM | < 3 ms |
 | Q10 | Loop (pest) | `SELECT * FROM outbreaks_by_region WHERE region_id=? AND week=?` | region_id, week | LOCAL_ONE | < 5 ms |
 | Q11 | API | `SELECT * FROM feed_by_farmer WHERE farmer_id=? LIMIT 20` (paged) | farmer_id | LOCAL_ONE | < 5 ms |
-| Q12 | API | `UPDATE decision_log SET feedback=? WHERE field_id=? AND month=? AND decision_id=?` | field_id, month | LOCAL_QUORUM | < 3 ms |
+| Q12 | API | `UPDATE decision_log USING TTL ? SET feedback=?, ... WHERE field_id=? AND month=? AND decision_id=?`, `UPDATE feed_by_farmer USING TTL ? SET status=? WHERE farmer_id=? AND created_at=?`, and the field's hold in `field_state`. The TTL is what the row has left, so the answer does not outlive it | field_id, month / farmer_id / field_id | LOCAL_QUORUM | < 3 ms |
 | Q13 | Weather fan-out | `SELECT field_id FROM fields_by_cell WHERE grid_cell=?` | grid_cell | LOCAL_ONE | < 5 ms |
 | Q14 | Weather puller | `SELECT grid_cell FROM weather_cells WHERE shard=?` (16 shards, hourly) | shard | LOCAL_ONE | < 5 ms |
 | Q15 | Loop (hourly) | `SELECT device_id, kind FROM devices_by_field WHERE field_id=?` and `SELECT area_ha FROM fields_by_farm WHERE farm_id=? AND field_id=?` | field_id / farm_id | LOCAL_ONE | < 5 ms |
