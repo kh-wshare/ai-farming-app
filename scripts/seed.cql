@@ -1,8 +1,11 @@
 -- Sample data for local development: one farmer, one farm, the three fields from the design,
 -- and one soil sensor on North paddy. Safe to run more than once (fixed ids).
 
+-- Sign in as the demo farmer with +1 555 555 0100 (a fictional number): farm-api logs the code.
 INSERT INTO farm.users (user_id, phone, name, role, lang, created_at)
-VALUES (11111111-1111-1111-1111-111111111111, '+000000000', 'Demo farmer', 'farmer', 'en', toTimestamp(now()));
+VALUES (11111111-1111-1111-1111-111111111111, '+15555550100', 'Demo farmer', 'farmer', 'en', toTimestamp(now()));
+INSERT INTO farm.users_by_phone (phone, user_id)
+VALUES ('+15555550100', 11111111-1111-1111-1111-111111111111);
 
 INSERT INTO farm.farms_by_owner (owner_id, farm_id, name)
 VALUES (11111111-1111-1111-1111-111111111111, 22222222-2222-2222-2222-222222222222, 'Demo farm');

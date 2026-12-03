@@ -357,6 +357,7 @@ Driver settings: token-aware + shard-aware load balancing, prepared statements c
 | --- | --- | --- | --- |
 | POST | `/v1/auth/otp` | Send OTP to phone | public |
 | POST | `/v1/auth/verify` | Verify OTP, return JWT (15 min) + refresh token | public |
+| POST | `/v1/auth/refresh` | Swap a refresh token (single use, 30 days) for a new JWT + refresh token | public |
 | GET / POST | `/v1/farms` | List / create farms | farmer, manager |
 | GET / POST | `/v1/farms/{farm_id}/fields` | List / create fields | farmer, manager |
 | PATCH | `/v1/fields/{field_id}` | Update crop, stage, thresholds, automation opt-in | farmer, manager |
