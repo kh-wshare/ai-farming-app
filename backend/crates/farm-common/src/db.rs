@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::{
     Config,
-    model::{FieldState, ForecastHour},
+    model::{FieldState, ForecastHour, Hold},
 };
 
 /// Shared handle to the session plus every prepared statement the services use.
@@ -55,6 +55,12 @@ struct Statements {
     get_commands: PreparedStatement,
     incr_water: PreparedStatement,
     incr_alerts: PreparedStatement,
+    get_feed_item: PreparedStatement,
+    get_decision: PreparedStatement,
+    set_decision_feedback: PreparedStatement,
+    set_feed_status: PreparedStatement,
+    set_hold: PreparedStatement,
+    clear_hold: PreparedStatement,
 }
 
 /// One item in a farmer's recommendations feed.
@@ -92,6 +98,39 @@ pub struct CommandEnd<'a> {
     pub litres_delivered: Option<f32>,
 }
 
+/// A decision as the farmer who got it can answer it: its feed item and its `decision_log` row.
+#[derive(Debug, Clone)]
+pub struct AnswerableDecision {
+    pub farmer_id: Uuid,
+    pub decision_id: Uuid,
+    pub field_id: Uuid,
+    pub month: String,
+    pub kind: String,
+    /// Seconds each row has left, so updating one does not outlive the rest of it.
+    feed_ttl: i32,
+    log_ttl: i32,
+}
+
+/// The farmer's answer to a decision (FR-10).
+#[derive(Debug, Clone, Copy)]
+pub struct Feedback<'a> {
+    /// `accept`, `reject` or `snooze` (`decision_log.feedback`).
+    pub action: &'a str,
+    /// `accepted`, `rejected` or `snoozed` (`feed_by_farmer.status`).
+    pub status: &'a str,
+    pub note: Option<&'a str>,
+    pub by: Uuid,
+    pub at: DateTime<Utc>,
+}
+
+/// What an answer does to the field's [`Hold`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum HoldChange {
+    Keep,
+    Set(Hold),
+    Clear,
+}
+
 /// Everything recorded about one decision (tech spec §3.5).
 #[derive(Debug, Clone)]
 pub struct DecisionRecord<'a> {
@@ -106,6 +145,30 @@ pub struct DecisionRecord<'a> {
     pub title: String,
     pub reason: String,
     pub soil_moisture: Option<f32>,
+    /// The decision gives held-back advice whose hold is over, so the hold is removed.
+    pub ends_hold: bool,
+}
+
+/// `field_state` as Q3 reads it; more columns than the tuple impls take.
+#[derive(scylla::DeserializeRow)]
+struct FieldStateRow {
+    field_id: Uuid,
+    farm_id: Option<Uuid>,
+    farmer_id: Option<Uuid>,
+    crop: Option<String>,
+    stage: Option<String>,
+    grid_cell: Option<String>,
+    soil_moisture: Option<f32>,
+    last_reading_at: Option<DateTime<Utc>>,
+    last_decision: Option<String>,
+    last_decision_id: Option<CqlTimeuuid>,
+    automation_enabled: Option<bool>,
+    auto_threshold: Option<f32>,
+    max_litres_day: Option<f32>,
+    thresholds: Option<HashMap<String, f32>>,
+    hold_kind: Option<String>,
+    hold_until: Option<DateTime<Utc>>,
+    hold_repeat: Option<bool>,
 }
 
 impl Store {
@@ -127,8 +190,8 @@ impl Store {
         let q = Statements {
             get_field_state: prepare(&session, t, Consistency::LocalQuorum, true,
                 "SELECT field_id, farm_id, farmer_id, crop, stage, grid_cell, soil_moisture, last_reading_at, \
-                 last_decision, automation_enabled, auto_threshold, max_litres_day, thresholds \
-                 FROM field_state WHERE field_id = ?").await?,
+                 last_decision, last_decision_id, automation_enabled, auto_threshold, max_litres_day, \
+                 thresholds, hold_kind, hold_until, hold_repeat FROM field_state WHERE field_id = ?").await?,
             update_field_decision: prepare(&session, t, Consistency::LocalQuorum, true,
                 "UPDATE field_state SET last_decision = ?, last_decision_id = ?, last_decided_at = ?, \
                  soil_moisture = ? WHERE field_id = ?").await?,
@@ -185,6 +248,20 @@ impl Store {
                  WHERE field_id = ? AND day = ?").await?,
             incr_alerts: prepare(&session, t, Consistency::LocalQuorum, false,
                 "UPDATE field_counters SET alerts_sent = alerts_sent + 1 WHERE field_id = ? AND day = ?").await?,
+            get_feed_item: prepare(&session, t, Consistency::LocalQuorum, true,
+                "SELECT field_id, decision_id, TTL(title) FROM feed_by_farmer \
+                 WHERE farmer_id = ? AND created_at = ?").await?,
+            get_decision: prepare(&session, t, Consistency::LocalQuorum, true,
+                "SELECT kind, TTL(kind) FROM decision_log WHERE field_id = ? AND month = ? AND decision_id = ?").await?,
+            set_decision_feedback: prepare(&session, t, Consistency::LocalQuorum, true,
+                "UPDATE decision_log USING TTL ? SET feedback = ?, feedback_note = ?, feedback_by = ?, \
+                 feedback_at = ? WHERE field_id = ? AND month = ? AND decision_id = ?").await?,
+            set_feed_status: prepare(&session, t, Consistency::LocalQuorum, true,
+                "UPDATE feed_by_farmer USING TTL ? SET status = ? WHERE farmer_id = ? AND created_at = ?").await?,
+            set_hold: prepare(&session, t, Consistency::LocalQuorum, true,
+                "UPDATE field_state SET hold_kind = ?, hold_until = ?, hold_repeat = ? WHERE field_id = ?").await?,
+            clear_hold: prepare(&session, t, Consistency::LocalQuorum, true,
+                "DELETE hold_kind, hold_until, hold_repeat FROM field_state WHERE field_id = ?").await?,
         };
 
         tracing::info!(nodes = ?cfg.scylla_nodes, keyspace = %cfg.scylla_keyspace, "connected to ScyllaDB");
@@ -215,42 +292,37 @@ impl Store {
 
     /// Q3: the loop's working memory.
     pub async fn field_state(&self, field_id: Uuid) -> Result<Option<FieldState>> {
-        type Row = (
-            Uuid,
-            Option<Uuid>,
-            Option<Uuid>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<f32>,
-            Option<DateTime<Utc>>,
-            Option<String>,
-            Option<bool>,
-            Option<f32>,
-            Option<f32>,
-            Option<HashMap<String, f32>>,
-        );
         let rows = self
             .exec(&self.q.get_field_state, (field_id,))
             .await?
             .into_rows_result()?;
-        let Some(r) = rows.maybe_first_row::<Row>()? else {
+        let Some(r) = rows.maybe_first_row::<FieldStateRow>()? else {
             return Ok(None);
         };
+        let hold = match (r.hold_kind, r.hold_until) {
+            (Some(kind), Some(until)) => Some(Hold {
+                kind,
+                until,
+                repeat: r.hold_repeat.unwrap_or(false),
+            }),
+            _ => None,
+        };
         Ok(Some(FieldState {
-            field_id: r.0,
-            farm_id: r.1,
-            farmer_id: r.2,
-            crop: r.3.unwrap_or_default(),
-            stage: r.4.unwrap_or_default(),
-            grid_cell: r.5.unwrap_or_default(),
-            soil_moisture: r.6,
-            last_reading_at: r.7,
-            last_decision: r.8,
-            automation_enabled: r.9.unwrap_or(false),
-            auto_threshold: r.10.unwrap_or(0.85),
-            max_litres_day: r.11.unwrap_or(0.0),
-            thresholds: r.12.unwrap_or_default(),
+            field_id: r.field_id,
+            farm_id: r.farm_id,
+            farmer_id: r.farmer_id,
+            crop: r.crop.unwrap_or_default(),
+            stage: r.stage.unwrap_or_default(),
+            grid_cell: r.grid_cell.unwrap_or_default(),
+            soil_moisture: r.soil_moisture,
+            last_reading_at: r.last_reading_at,
+            last_decision: r.last_decision,
+            last_decision_id: r.last_decision_id.map(Uuid::from),
+            hold,
+            automation_enabled: r.automation_enabled.unwrap_or(false),
+            auto_threshold: r.auto_threshold.unwrap_or(0.85),
+            max_litres_day: r.max_litres_day.unwrap_or(0.0),
+            thresholds: r.thresholds.unwrap_or_default(),
         }))
     }
 
@@ -302,7 +374,8 @@ impl Store {
     ) -> Result<Uuid> {
         let decision_id = new_timeuuid();
         let tid = CqlTimeuuid::from(decision_id);
-        let month = month_key(now);
+        // From the id, so an answer to the decision finds its partition (Q12).
+        let month = timeuuid_month(decision_id).unwrap_or_else(|| month_key(now));
         let day: NaiveDate = now.date_naive();
 
         let log = self.exec(
@@ -324,10 +397,18 @@ impl Store {
             (d.kind, tid, now, d.soil_moisture, d.field_id),
         );
         let counter = self.exec(&self.q.incr_decisions, (d.field_id, day));
-        let (a, b, c) = tokio::join!(log, state, counter);
+        // Before the feed item: an answer to this decision may set a new hold.
+        let hold = async {
+            if d.ends_hold {
+                self.exec(&self.q.clear_hold, (d.field_id,)).await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let (a, b, c, h) = tokio::join!(log, state, counter, hold);
         a?;
         b?;
         c?;
+        h?;
 
         if let Some(farmer_id) = d.farmer_id {
             self.exec(
@@ -612,6 +693,93 @@ impl Store {
         Ok(())
     }
 
+    /// The farmer's decision `decision_id`: in their feed and in the decision log. `None` for
+    /// anyone else's, or one that has expired.
+    pub async fn answerable_decision(
+        &self,
+        farmer_id: Uuid,
+        decision_id: Uuid,
+    ) -> Result<Option<AnswerableDecision>> {
+        let Some(month) = timeuuid_month(decision_id) else {
+            return Ok(None);
+        };
+        let tid = CqlTimeuuid::from(decision_id);
+        let rows = self
+            .exec(&self.q.get_feed_item, (farmer_id, tid))
+            .await?
+            .into_rows_result()?;
+        type FeedRow = (Option<Uuid>, Option<CqlTimeuuid>, Option<i32>);
+        let Some((Some(field_id), Some(id), feed_ttl)) = rows.maybe_first_row::<FeedRow>()? else {
+            return Ok(None);
+        };
+        if Uuid::from(id) != decision_id {
+            return Ok(None);
+        }
+        let rows = self
+            .exec(&self.q.get_decision, (field_id, month.as_str(), tid))
+            .await?
+            .into_rows_result()?;
+        let Some((kind, log_ttl)) = rows.maybe_first_row::<(Option<String>, Option<i32>)>()? else {
+            return Ok(None);
+        };
+        Ok(Some(AnswerableDecision {
+            farmer_id,
+            decision_id,
+            field_id,
+            month,
+            kind: kind.unwrap_or_default(),
+            // No TTL (0) keeps the update without one too.
+            feed_ttl: feed_ttl.unwrap_or(0),
+            log_ttl: log_ttl.unwrap_or(0),
+        }))
+    }
+
+    /// Q12: stores the farmer's answer in the decision log and the feed, and changes the field's
+    /// hold. Idempotent: the same answer again writes the same values.
+    pub async fn record_feedback(
+        &self,
+        d: &AnswerableDecision,
+        f: &Feedback<'_>,
+        hold: &HoldChange,
+    ) -> Result<()> {
+        let tid = CqlTimeuuid::from(d.decision_id);
+        let log = self.exec(
+            &self.q.set_decision_feedback,
+            (
+                d.log_ttl,
+                f.action,
+                f.note,
+                f.by,
+                f.at,
+                d.field_id,
+                d.month.as_str(),
+                tid,
+            ),
+        );
+        let feed = self.exec(
+            &self.q.set_feed_status,
+            (d.feed_ttl, f.status, d.farmer_id, tid),
+        );
+        let hold = async {
+            match hold {
+                HoldChange::Keep => {}
+                HoldChange::Set(h) => {
+                    self.exec(
+                        &self.q.set_hold,
+                        (h.kind.as_str(), h.until, h.repeat, d.field_id),
+                    )
+                    .await?;
+                }
+                HoldChange::Clear => {
+                    self.exec(&self.q.clear_hold, (d.field_id,)).await?;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(log, feed, hold)?;
+        Ok(())
+    }
+
     /// Q11: newest recommendations for a farmer.
     pub async fn feed(&self, farmer_id: Uuid, limit: i32) -> Result<Vec<FeedItem>> {
         type Row = (
@@ -691,16 +859,15 @@ pub fn month_key(t: DateTime<Utc>) -> String {
     format!("{:04}-{:02}", t.year(), t.month())
 }
 
+/// The month bucket of a timeuuid's time; `None` for an id that is not a timeuuid.
+pub fn timeuuid_month(id: Uuid) -> Option<String> {
+    let (secs, nanos) = id.get_timestamp()?.to_unix();
+    DateTime::from_timestamp(i64::try_from(secs).ok()?, nanos).map(month_key)
+}
+
 /// The `valve_commands` month of a command: from its timeuuid, else when it was sent.
 fn command_month(cmd_id: Uuid, sent_at: DateTime<Utc>) -> String {
-    let t = cmd_id
-        .get_timestamp()
-        .and_then(|ts| {
-            let (secs, nanos) = ts.to_unix();
-            DateTime::from_timestamp(i64::try_from(secs).ok()?, nanos)
-        })
-        .unwrap_or(sent_at);
-    month_key(t)
+    timeuuid_month(cmd_id).unwrap_or_else(|| month_key(sent_at))
 }
 
 /// Version-1 (time-based) UUID for `timeuuid` columns.
@@ -732,5 +899,14 @@ mod tests {
     #[test]
     fn timeuuids_are_version_1() {
         assert_eq!(new_timeuuid().get_version_num(), 1);
+    }
+
+    #[test]
+    fn a_timeuuid_knows_its_month() {
+        let before = Utc::now();
+        let id = new_timeuuid();
+        let month = timeuuid_month(id).expect("timeuuid");
+        assert!(month == month_key(before) || month == month_key(Utc::now()));
+        assert_eq!(timeuuid_month(Uuid::new_v4()), None, "not a timeuuid");
     }
 }

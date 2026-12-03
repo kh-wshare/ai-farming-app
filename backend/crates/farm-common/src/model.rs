@@ -18,6 +18,12 @@ pub struct FieldState {
     pub soil_moisture: Option<f32>,
     pub last_reading_at: Option<DateTime<Utc>>,
     pub last_decision: Option<String>,
+    /// Id of `last_decision` in `decision_log`.
+    #[serde(default)]
+    pub last_decision_id: Option<Uuid>,
+    /// Advice the farmer rejected or snoozed, held back for a while (FR-10).
+    #[serde(default)]
+    pub hold: Option<Hold>,
     pub automation_enabled: bool,
     pub auto_threshold: f32,
     pub max_litres_day: f32,
@@ -29,6 +35,18 @@ impl FieldState {
     pub fn moisture_target_low(&self) -> f32 {
         self.thresholds.get("moisture_low").copied().unwrap_or(25.0)
     }
+}
+
+/// Advice of one kind that the loop does not give again until `until` (FR-10). Set by farm-api
+/// when the farmer rejects or snoozes the field's latest decision.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Hold {
+    /// Decision kind held back, e.g. `irrigate`.
+    pub kind: String,
+    pub until: DateTime<Utc>,
+    /// Snoozed: give the advice again when the hold ends, if the model still proposes it.
+    /// Rejected: it comes back only when the advice changes.
+    pub repeat: bool,
 }
 
 /// A device reading as published over MQTT (`farm/{farm_id}/device/{device_id}/reading`).
