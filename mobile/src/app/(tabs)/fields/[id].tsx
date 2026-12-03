@@ -14,6 +14,7 @@ import { DevicesCard } from "@/components/field/devices-card";
 import { StatTile } from "@/components/field/stat-tile";
 import { MOISTURE_TEXT } from "@/components/home/fields-card";
 import { MoistureChart } from "@/components/moisture-chart";
+import { OfflineBanner } from "@/components/offline-banner";
 import { ScreenHeader } from "@/components/screen-header";
 import { useI18n } from "@/lib/i18n";
 import { adviceHref } from "@/lib/routes";
@@ -39,7 +40,7 @@ export default function FieldScreen(): JSX.Element {
   const { t, locale } = useI18n();
   const [tab, setTab] = useState<Tab>("overview");
   const [sample] = useState(() => sampleFieldDetail(id));
-  const live = useFieldState(id);
+  const { state: live, savedAt } = useFieldState(id);
   const field = sampleField(id);
 
   if (!field) {
@@ -82,6 +83,8 @@ export default function FieldScreen(): JSX.Element {
             </Chip>
           }
         />
+
+        {savedAt && <OfflineBanner savedAt={savedAt} />}
 
         <Tabs value={tab} onValueChange={(v) => setTab(v as Tab)}>
           <Tabs.List>

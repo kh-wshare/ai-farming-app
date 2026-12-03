@@ -363,6 +363,50 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
     }
 
+    /// NFR-09: the largest feed page, at the longest title and reason in a 3-byte script, and a
+    /// field state, each under 50 KB before compression.
+    #[test]
+    fn payloads_stay_under_50_kb() {
+        use farm_common::db::{FEED_REASON_MAX, FEED_TITLE_MAX, FeedItem, clip};
+
+        let long = "ក".repeat(1000);
+        let item = FeedItem {
+            created_at: Uuid::now_v1(&[1; 6]),
+            field_id: Uuid::new_v4(),
+            decision_id: Uuid::now_v1(&[1; 6]),
+            title: clip(&long, FEED_TITLE_MAX).into_owned(),
+            reason: clip(&long, FEED_REASON_MAX).into_owned(),
+            confidence: 0.123_456_79,
+            status: "snoozed".into(),
+        };
+        let page = json!({ "items": vec![item; 50] }).to_string();
+        assert!(page.len() < 50_000, "feed page is {} bytes", page.len());
+
+        let state = farm_common::model::FieldState {
+            field_id: Uuid::new_v4(),
+            farm_id: Some(Uuid::new_v4()),
+            farmer_id: Some(Uuid::new_v4()),
+            crop: "a".repeat(40),
+            stage: "a".repeat(40),
+            grid_cell: "-900:-1800".into(),
+            soil_moisture: Some(18.0),
+            last_reading_at: Some(Utc::now()),
+            last_decision: Some("irrigate".into()),
+            last_decision_id: Some(Uuid::now_v1(&[1; 6])),
+            hold: Some(farm_common::model::Hold {
+                kind: "irrigate".into(),
+                until: Utc::now(),
+                repeat: true,
+            }),
+            automation_enabled: true,
+            auto_threshold: 0.85,
+            max_litres_day: 4000.0,
+            thresholds: (0..20).map(|i| (format!("threshold_{i}"), 25.0)).collect(),
+        };
+        let state = serde_json::to_string(&state).expect("json");
+        assert!(state.len() < 50_000, "field state is {} bytes", state.len());
+    }
+
     fn irrigate(field_id: Uuid, farmer_id: Uuid) -> DecisionRecord<'static> {
         DecisionRecord {
             field_id,

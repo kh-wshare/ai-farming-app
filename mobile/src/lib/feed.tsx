@@ -17,6 +17,7 @@ import { AppState } from "react-native";
 import { api, type FeedbackAction, type FeedItem, isNetworkError, newIdempotencyKey } from "./api";
 import { useAuth } from "./auth";
 import { offline, type QueuedAction } from "./offline";
+import { latestAnswers } from "./outbox";
 import { sampleAdvice } from "./sample-data";
 
 /** What happened to an answer: sent, saved for later, or not sendable (sample advice). */
@@ -50,8 +51,9 @@ const STATUS: Record<FeedbackAction, FeedItem["status"]> = {
 
 /** Shows queued answers as given, so the same advice isn't asked about twice. */
 function withQueued(items: FeedItem[], queued: QueuedAction[]): FeedItem[] {
+  const latest = latestAnswers(queued);
   return items.map((item) => {
-    const answer = [...queued].reverse().find((q) => q.decision_id === item.decision_id);
+    const answer = latest.get(item.decision_id);
     return answer ? { ...item, status: STATUS[answer.action] } : item;
   });
 }

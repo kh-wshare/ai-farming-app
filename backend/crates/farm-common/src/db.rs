@@ -5,7 +5,7 @@
 //! * reads that drive decisions and all writes use `LOCAL_QUORUM`, dashboard reads `LOCAL_ONE`;
 //! * counter updates are **not** idempotent, so they are never retried automatically.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{borrow::Cow, collections::HashMap, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
@@ -61,6 +61,23 @@ struct Statements {
     set_feed_status: PreparedStatement,
     set_hold: PreparedStatement,
     clear_hold: PreparedStatement,
+}
+
+/// Longest feed title and reason, in characters. With these a full feed page (50 items) stays
+/// under 50 KB (NFR-09) even in a script of 3 bytes a character, such as Khmer. The decision log
+/// keeps the whole reason in `output`.
+pub const FEED_TITLE_MAX: usize = 60;
+pub const FEED_REASON_MAX: usize = 160;
+
+/// `s` cut to at most `max` characters, the last one "…" when it is cut.
+pub fn clip(s: &str, max: usize) -> Cow<'_, str> {
+    match s.char_indices().nth(max) {
+        None => Cow::Borrowed(s),
+        Some(_) => {
+            let keep: String = s.chars().take(max.saturating_sub(1)).collect();
+            Cow::Owned(keep + "…")
+        }
+    }
 }
 
 /// One item in a farmer's recommendations feed.
@@ -418,8 +435,8 @@ impl Store {
                     tid,
                     d.field_id,
                     tid,
-                    d.title.as_str(),
-                    d.reason.as_str(),
+                    clip(&d.title, FEED_TITLE_MAX).as_ref(),
+                    clip(&d.reason, FEED_REASON_MAX).as_ref(),
                     d.confidence,
                 ),
             )
@@ -899,6 +916,14 @@ mod tests {
     #[test]
     fn timeuuids_are_version_1() {
         assert_eq!(new_timeuuid().get_version_num(), 1);
+    }
+
+    #[test]
+    fn clip_cuts_by_characters() {
+        assert_eq!(clip("short", 10), "short");
+        assert_eq!(clip("exactly10!", 10), "exactly10!");
+        assert_eq!(clip("eleven char", 10), "eleven ch…");
+        assert_eq!(clip(&"ក".repeat(12), 10).chars().count(), 10);
     }
 
     #[test]

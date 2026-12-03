@@ -1,28 +1,26 @@
 // What the app keeps on the phone so it works without a connection (FR-17, NFR-09):
 //
 // * the last feed farm-api sent, shown with its time when the server can't be reached;
+// * the last state of each field the farmer opened, shown the same way;
 // * an outbox of answers the farmer gave while offline, sent in order when the app reconnects.
+//   Only the latest answer to each decision is kept (outbox.ts).
 //
 // Stored per farmer in AsyncStorage (SecureStore caps values at about 2 KB). Nothing here is a
 // secret, but it is the farmer's data, so sign-out deletes it (NFR-11).
 import AsyncStorage from "@react-native-async-storage/async-storage";
 
-import { ApiError, api, type FeedbackAction, type FeedItem } from "./api";
+import { ApiError, api, type FeedItem, type FieldState } from "./api";
+import { addToOutbox, type QueuedAction } from "./outbox";
+
+export type { QueuedAction } from "./outbox";
 
 export type SavedFeed = { items: FeedItem[]; saved_at: string };
-
-export type QueuedAction = {
-  /** Also the Idempotency-Key, so a retry after a lost answer is not applied twice. */
-  id: string;
-  decision_id: string;
-  field_id: string;
-  action: FeedbackAction;
-  note?: string;
-  queued_at: string;
-};
+export type SavedField = { state: FieldState; saved_at: string };
 
 const feedKey = (farmerId: string) => `feed.${farmerId}`;
 const outboxKey = (farmerId: string) => `outbox.${farmerId}`;
+// One entry per farmer for all their fields, so sign-out deletes them with one key.
+const fieldsKey = (farmerId: string) => `fields.${farmerId}`;
 
 async function read<T>(key: string): Promise<T | null> {
   try {
@@ -46,9 +44,18 @@ export const offline = {
   saveFeed: (farmerId: string, items: FeedItem[]) =>
     write(feedKey(farmerId), { items, saved_at: new Date().toISOString() } satisfies SavedFeed),
 
+  async savedField(farmerId: string, fieldId: string): Promise<SavedField | null> {
+    return (await read<Record<string, SavedField>>(fieldsKey(farmerId)))?.[fieldId] ?? null;
+  },
+  async saveField(farmerId: string, state: FieldState): Promise<void> {
+    const saved = (await read<Record<string, SavedField>>(fieldsKey(farmerId))) ?? {};
+    saved[state.field_id] = { state, saved_at: new Date().toISOString() };
+    await write(fieldsKey(farmerId), saved);
+  },
+
   outbox: async (farmerId: string) => (await read<QueuedAction[]>(outboxKey(farmerId))) ?? [],
   async enqueue(farmerId: string, action: QueuedAction): Promise<QueuedAction[]> {
-    const next = [...(await offline.outbox(farmerId)), action];
+    const next = addToOutbox(await offline.outbox(farmerId), action);
     await write(outboxKey(farmerId), next);
     return next;
   },
@@ -82,5 +89,7 @@ export const offline = {
 
   /** Deletes everything kept for this farmer. Called on sign-out. */
   clear: (farmerId: string) =>
-    AsyncStorage.multiRemove([feedKey(farmerId), outboxKey(farmerId)]).catch(() => undefined),
+    AsyncStorage.multiRemove([feedKey(farmerId), outboxKey(farmerId), fieldsKey(farmerId)]).catch(
+      () => undefined
+    ),
 };

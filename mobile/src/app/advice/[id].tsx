@@ -91,16 +91,20 @@ function AdviceDetail({ advice, isSample }: { advice: FeedItem; isSample: boolea
   const level = confidenceLevel(advice.confidence);
   const percent = Math.round(advice.confidence * 100);
 
-  const fieldState = useFieldState(advice.field_id);
+  const { state: fieldState, savedAt } = useFieldState(advice.field_id);
   const [autoOverride, setAutoOverride] = useState<boolean | null>(null);
   const autoEnabled = autoOverride ?? fieldState?.automation_enabled ?? false;
   const autoThreshold = Math.round((fieldState?.auto_threshold ?? 0.85) * 100);
 
   async function setAutomation(enabled: boolean): Promise<void> {
     setAutoOverride(enabled);
-    if (!fieldState) {
+    if (!fieldState || savedAt) {
       // Not connected: nothing to save it to.
-      toast.show({ label: t("home.sampleTitle"), description: t("home.sampleBody") });
+      toast.show(
+        savedAt
+          ? { label: t("home.offlineTitle") }
+          : { label: t("home.sampleTitle"), description: t("home.sampleBody") }
+      );
       setAutoOverride(null);
       return;
     }
