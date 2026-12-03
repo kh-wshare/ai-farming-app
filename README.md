@@ -76,7 +76,9 @@ CI (`.github/workflows/ci.yml`) runs these jobs in parallel on every PR and ever
 
 Integration tests are marked `#[ignore]`, so a plain `cargo test` needs no database. They use fresh random ids, so they can run against your dev database.
 
-The CI load test is small: 200 fields, 400 devices, 400 readings/s. It fails if any reading is lost or rejected, if a field has no loop, if a loop errors, or if loop p99 is over 2 s. Its report, logs and metrics are uploaded as the `loadtest-report` artifact. The release gate at 2× the production loop count runs on staging (tech spec §12).
+The CI load test is small: 200 fields, 400 devices, 400 readings/s. It fails if any reading is lost or rejected, if a field has no loop, if a loop errors, or if loop p99 or reading → decision p99 (NFR-02) is over 2 s. Its report, logs and metrics are uploaded as the `loadtest-report` artifact. The release gate at 2× the production loop count runs on staging (tech spec §12).
+
+To try the launch load locally (10,000 loops, 3 devices each, a reading a minute; tech spec §8.1): `LOAD_FIELDS=10000 LOAD_DEVICES_PER_FIELD=3 LOAD_INTERVAL_SECS=60 LOAD_DURATION_SECS=180 make loadtest`.
 
 ## Status
 
@@ -85,7 +87,7 @@ This is the Phase 1 scaffold. What works and what's next:
 | Area | Now | Next (Trello) |
 | --- | --- | --- |
 | Ingest | MQTT intake, validation, de-dup by key, readings stored, wake events; hourly Open-Meteo forecasts per grid cell (`make weather`) that wake loops when rain or temperature changes | HTTPS intake, gateway replay, per-device auth, a standby weather puller |
-| Engine | Rendezvous scheduler, per-field loops with coalescing and back-pressure, baseline irrigation model, safety guard, decision log + counters + feed | Read 24 h readings and forecast (Q4/Q5), NATS KV heartbeats, valve commands |
+| Engine | Rendezvous scheduler, per-field loops with coalescing and back-pressure; each loop recalls its 24 h of soil moisture (incremental reads), the forecast, field area and today's water use, and writes the newest reading back; baseline irrigation model, safety guard, decision log + counters + feed | Start loops for fields that get no wake, NATS KV heartbeats, valve commands |
 | API | `/health`; phone sign-in (SMS code, 15-min JWT, rotating refresh tokens, roles); farms, fields (boundary, area, weather cell) and device pairing; field state and farmer feed scoped to the signed-in user | SMS gateway for codes, unpairing devices, feedback, overrides, photos, assistant |
 | Web | HeroUI v3 dashboard shell with summary and review queue (sample data) | Live review queue, outbreaks, device health |
 | Mobile | Expo + HeroUI Native, 5 tabs. Sign in (phone + SMS code, language picker: English, Khmer draft) and Home (weather, today's advice, fields) built from the design; optional demo sign-in for running without farm-api | Token refresh in the app, weather and field-list API, remaining screens |
