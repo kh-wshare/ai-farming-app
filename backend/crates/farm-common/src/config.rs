@@ -262,6 +262,27 @@ pub struct AuthConfig {
     /// `OTP_DELIVERY`: `log` (default locally and in staging) or `disabled` (default in
     /// production, where `log` is refused).
     pub otp_delivery: OtpDelivery,
+    /// `OTP_TEST_PHONE` + `OTP_TEST_CODE`: one phone that always gets this code instead of a
+    /// random one, for trying sign-in without reading logs. Local only: refused unless
+    /// `APP_ENV=local`, because a fixed code is a way into that account.
+    pub test_login: Option<TestLogin>,
+}
+
+/// A phone whose sign-in code is fixed (local development only).
+#[derive(Clone)]
+pub struct TestLogin {
+    /// As written in the setting; farm-api checks it is a phone number in E.164.
+    pub phone: String,
+    pub code: String,
+}
+
+impl std::fmt::Debug for TestLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TestLogin")
+            .field("phone", &self.phone)
+            .field("code", &"[redacted]")
+            .finish()
+    }
 }
 
 /// Shortest accepted `JWT_SECRET`, in bytes (HS256 wants a key at least as long as its hash).
@@ -296,10 +317,31 @@ impl AuthConfig {
         if production && otp_delivery == OtpDelivery::Log {
             r.fail("OTP_DELIVERY=log would write sign-in codes to production logs".into());
         }
+        let test_login = match (r.get("OTP_TEST_PHONE"), r.get("OTP_TEST_CODE")) {
+            (None, None) => None,
+            (Some(_), Some(_)) if !r.env.is_local() => {
+                r.fail(format!(
+                    "OTP_TEST_PHONE / OTP_TEST_CODE are for local development only, not APP_ENV={}",
+                    r.env
+                ));
+                None
+            }
+            (Some(phone), Some(code)) => {
+                if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+                    r.fail("OTP_TEST_CODE must be 6 digits".into());
+                }
+                Some(TestLogin { phone, code })
+            }
+            _ => {
+                r.fail("set both OTP_TEST_PHONE and OTP_TEST_CODE, or neither".into());
+                None
+            }
+        };
         r.finish()?;
         Ok(Self {
             jwt_secret,
             otp_delivery,
+            test_login,
         })
     }
 }
@@ -858,6 +900,52 @@ mod tests {
             AuthConfig::from_lookup(lookup(&[("OTP_DELIVERY", "sms")])).expect_err("unknown")
         );
         assert!(msg.contains("OTP_DELIVERY"), "{msg}");
+    }
+
+    #[test]
+    fn a_fixed_test_code_is_local_only() {
+        let both = [
+            ("OTP_TEST_PHONE", "+85512345678"),
+            ("OTP_TEST_CODE", "111222"),
+        ];
+        let cfg = AuthConfig::from_lookup(lookup(&both)).expect("local");
+        let login = cfg.test_login.expect("test login");
+        assert_eq!(
+            (login.phone.as_str(), login.code.as_str()),
+            ("+85512345678", "111222")
+        );
+        assert!(
+            !format!("{login:?}").contains("111222"),
+            "code leaked into Debug"
+        );
+        assert!(
+            AuthConfig::from_lookup(lookup(&[]))
+                .expect("none")
+                .test_login
+                .is_none()
+        );
+
+        let secret = TempFile::new(&"k".repeat(48));
+        for env in ["staging", "production"] {
+            let mut vars = both.to_vec();
+            vars.extend([("APP_ENV", env), ("JWT_SECRET_FILE", secret.path())]);
+            let msg = format!(
+                "{:#}",
+                AuthConfig::from_lookup(lookup(&vars)).expect_err("refused")
+            );
+            assert!(msg.contains("local development only"), "{env}: {msg}");
+        }
+        let msg = format!(
+            "{:#}",
+            AuthConfig::from_lookup(lookup(&both[..1])).expect_err("half set")
+        );
+        assert!(msg.contains("both"), "{msg}");
+        let msg = format!(
+            "{:#}",
+            AuthConfig::from_lookup(lookup(&[both[0], ("OTP_TEST_CODE", "1234")]))
+                .expect_err("short")
+        );
+        assert!(msg.contains("6 digits"), "{msg}");
     }
 
     #[test]

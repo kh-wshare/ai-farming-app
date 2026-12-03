@@ -100,7 +100,11 @@ pub async fn request_code(
         }
     }
 
-    let code = otp::new_code();
+    // Expiry, single use and the attempt limit still apply to the fixed test code.
+    let code = match &auth.test_login {
+        Some((test_phone, test_code)) if *test_phone == phone => test_code.clone(),
+        _ => otp::new_code(),
+    };
     let stored = auth
         .store
         .put_code(

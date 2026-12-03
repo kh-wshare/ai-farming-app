@@ -51,6 +51,8 @@ make web       # http://localhost:5173
 make mobile    # scan the QR code with Expo Go
 ```
 
+Sign in as the demo farmer with `+1 555 555 0100`; farm-api logs the code. To skip the log, set `OTP_TEST_PHONE` and `OTP_TEST_CODE` in your `.env` (local only) and run `make seed` again: that phone always gets that code.
+
 Send a test reading for the demo sensor (any MQTT client):
 
 ```bash

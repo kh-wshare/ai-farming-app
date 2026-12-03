@@ -9,6 +9,17 @@ CQLSH="${CQLSH:-docker compose exec -T scylla cqlsh}"
 echo "→ sample farm"
 $CQLSH < scripts/seed.cql
 
+# OTP_TEST_PHONE (local .env) signs in as the demo farmer too, with the fixed OTP_TEST_CODE.
+if [[ -n "${OTP_TEST_PHONE:-}" ]]; then
+  phone=$(tr -d ' ().-' <<<"$OTP_TEST_PHONE")
+  if [[ "$phone" =~ ^\+[1-9][0-9]{7,14}$ ]]; then
+    echo "→ test phone $phone signs in as the demo farmer"
+    echo "INSERT INTO farm.users_by_phone (phone, user_id) VALUES ('$phone', 11111111-1111-1111-1111-111111111111);" | $CQLSH
+  else
+    echo "! OTP_TEST_PHONE=$OTP_TEST_PHONE is not in international format (e.g. +85512345678); skipped"
+  fi
+fi
+
 CSV="${SIM_DEVICES_FILE:-backend/sim-devices.csv}"
 if [[ -f "$CSV" ]]; then
   echo "→ simulated devices from $CSV"
