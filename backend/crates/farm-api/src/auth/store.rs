@@ -8,10 +8,10 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use farm_common::db::{lwt_applied, prepare};
+use farm_common::db::{lwt, lwt_applied, prepare};
 use scylla::{
     client::session::Session,
-    statement::{Consistency, SerialConsistency, prepared::PreparedStatement},
+    statement::{Consistency, prepared::PreparedStatement},
 };
 use uuid::Uuid;
 
@@ -380,11 +380,4 @@ impl AuthStore {
             .into_rows_result()?;
         Ok(rows.rows_num() > 0)
     }
-}
-
-/// Conditional statements: serial phase in the local datacenter. Not retried automatically: a
-/// timed-out LWT may have been applied.
-fn lwt(mut ps: PreparedStatement) -> PreparedStatement {
-    ps.set_serial_consistency(Some(SerialConsistency::LocalSerial));
-    ps
 }

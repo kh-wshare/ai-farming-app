@@ -1,11 +1,12 @@
 //! farm-api: REST + JSON for the mobile app and the agronomist dashboard (tech spec §6.2).
 //!
-//! Routes: health, sign-in (FR-01), field state and the farmer feed. Every route except health
-//! and sign-in needs an access token. The remaining routes land in Phase 1–3; see
+//! Routes: health, sign-in (FR-01), farms, fields and devices (FR-02, FR-03), field state and
+//! the farmer feed. Every route except health and sign-in needs an access token. The remaining routes land in Phase 1–3; see
 //! the Trello board.
 
 mod auth;
 mod error;
+mod farms;
 
 use std::{net::SocketAddr, sync::Arc};
 
@@ -15,7 +16,7 @@ use axum::{
     extract::{Path, Query, State},
     middleware,
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, patch, post},
 };
 use farm_common::{AuthConfig, Config, Store, Uses, telemetry};
 use serde::Deserialize;
@@ -25,12 +26,14 @@ use uuid::Uuid;
 use crate::{
     auth::{Auth, AuthUser, Role},
     error::ApiError,
+    farms::store::FarmStore,
 };
 
 #[derive(Clone)]
 pub struct AppState {
     pub store: Store,
     pub auth: Arc<Auth>,
+    pub farms: FarmStore,
 }
 
 #[tokio::main]
@@ -40,10 +43,12 @@ async fn main() -> Result<()> {
     telemetry::init("farm-api", cfg.metrics_addr)?;
     let store = Store::connect(&cfg).await?;
     let auth = Auth::new(&auth_cfg, &store, cfg.db_timeout).await?;
+    let farms = FarmStore::prepare(store.session().clone(), cfg.db_timeout).await?;
 
     let app = router(AppState {
         store,
         auth: Arc::new(auth),
+        farms,
     });
     let addr: SocketAddr = cfg.http_addr;
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -61,6 +66,19 @@ fn router(state: AppState) -> Router {
     let signed_in = Router::new()
         .route("/v1/fields/{field_id}/state", get(field_state))
         .route("/v1/feed", get(feed))
+        .route(
+            "/v1/farms",
+            get(farms::routes::list_farms).post(farms::routes::create_farm),
+        )
+        .route(
+            "/v1/farms/{farm_id}/fields",
+            get(farms::routes::list_fields).post(farms::routes::create_field),
+        )
+        .route("/v1/fields/{field_id}", patch(farms::routes::update_field))
+        .route(
+            "/v1/fields/{field_id}/devices",
+            get(farms::routes::list_devices).post(farms::routes::pair_device),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_auth,
@@ -141,9 +159,13 @@ mod tests {
         let auth = Auth::new(&auth_cfg, &store, cfg.db_timeout)
             .await
             .expect("auth");
+        let farms = FarmStore::prepare(store.session().clone(), cfg.db_timeout)
+            .await
+            .expect("farm store");
         let state = AppState {
             store,
             auth: Arc::new(auth),
+            farms,
         };
         let raw = SessionBuilder::new()
             .known_nodes(&cfg.scylla_nodes)
@@ -161,7 +183,21 @@ mod tests {
         token: Option<&str>,
         body: Option<Value>,
     ) -> (StatusCode, Value) {
+        send(app, method, uri, token, body, None).await
+    }
+
+    async fn send(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+        idempotency_key: Option<&str>,
+    ) -> (StatusCode, Value) {
         let mut req = Request::builder().method(method).uri(uri);
+        if let Some(k) = idempotency_key {
+            req = req.header("idempotency-key", k);
+        }
         if let Some(t) = token {
             req = req.header(header::AUTHORIZATION, format!("Bearer {t}"));
         }
@@ -506,5 +542,281 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["error"]["code"], "code_expired");
+    }
+
+    /// About 1 ha near Phnom Penh, as `[[lon, lat], …]`.
+    fn hectare() -> Value {
+        let (lon, lat) = (104.92_f64, 11.56_f64);
+        let dlat = 100.0 / 111_195.0;
+        let dlon = dlat / lat.to_radians().cos();
+        json!([
+            [lon, lat],
+            [lon + dlon, lat],
+            [lon + dlon, lat + dlat],
+            [lon, lat + dlat],
+            [lon, lat]
+        ])
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ScyllaDB with the schema applied: run `make it`"]
+    async fn farmers_create_farms_and_fields_and_pair_devices() {
+        let (app, state, raw) = app().await;
+        let owner_id = Uuid::new_v4();
+        let owner = token(&state, owner_id, Role::Farmer);
+
+        let (status, body) = call(&app, "GET", "/v1/farms", Some(&owner), None).await;
+        assert_eq!((status, &body["items"]), (StatusCode::OK, &json!([])));
+
+        // A retried POST with the same Idempotency-Key makes one farm.
+        let new_farm = json!({ "name": "  Demo farm " });
+        let (status, farm) = send(
+            &app,
+            "POST",
+            "/v1/farms",
+            Some(&owner),
+            Some(new_farm.clone()),
+            Some("k1"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{farm}");
+        assert_eq!(farm["name"], "Demo farm");
+        let (_, again) = send(
+            &app,
+            "POST",
+            "/v1/farms",
+            Some(&owner),
+            Some(new_farm),
+            Some("k1"),
+        )
+        .await;
+        assert_eq!(again["farm_id"], farm["farm_id"]);
+        let (_, body) = call(&app, "GET", "/v1/farms", Some(&owner), None).await;
+        assert_eq!(body["items"].as_array().map(Vec::len), Some(1));
+        let farm_id = farm["farm_id"].as_str().expect("farm_id").to_owned();
+
+        let fields_uri = format!("/v1/farms/{farm_id}/fields");
+        let new_field = json!({
+            "name": "North paddy", "crop": "Rice", "variety": "jasmine",
+            "planting_date": "2026-11-20", "soil_type": "clay loam", "boundary": hectare(),
+        });
+        let (status, field) = call(
+            &app,
+            "POST",
+            &fields_uri,
+            Some(&owner),
+            Some(new_field.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{field}");
+        assert_eq!(field["crop"], "rice");
+        assert_eq!(field["stage"], "seedling");
+        assert_eq!(field["grid_cell"], "115:1049");
+        assert_eq!(field["planting_date"], "2026-11-20");
+        assert_eq!(field["automation_enabled"], false);
+        assert_eq!(
+            field["boundary"].as_array().map(Vec::len),
+            Some(4),
+            "closing point dropped"
+        );
+        let area = field["area_ha"].as_f64().expect("area");
+        assert!((area - 1.0).abs() < 0.02, "{area}");
+        let field_id = field["field_id"].as_str().expect("field_id").to_owned();
+
+        let (_, body) = call(&app, "GET", &fields_uri, Some(&owner), None).await;
+        assert_eq!(body["items"][0]["field_id"], field_id);
+        let (status, _) = call(
+            &app,
+            "GET",
+            &format!("/v1/fields/{field_id}/state"),
+            Some(&owner),
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the loop state belongs to the owner"
+        );
+        let cell: (Uuid,) = raw
+            .query_unpaged(
+                "SELECT field_id FROM fields_by_cell WHERE grid_cell = '115:1049' AND field_id = ?",
+                (Uuid::parse_str(&field_id).expect("uuid"),),
+            )
+            .await
+            .expect("fields_by_cell")
+            .into_rows_result()
+            .expect("rows")
+            .first_row()
+            .expect("in its weather cell");
+        assert_eq!(cell.0.to_string(), field_id);
+
+        let mut bad = new_field.clone();
+        bad["boundary"] = json!([[104.9, 11.5], [104.9, 11.6]]);
+        let (status, body) = call(&app, "POST", &fields_uri, Some(&owner), Some(bad)).await;
+        assert_eq!(
+            (status, &body["error"]["code"]),
+            (StatusCode::UNPROCESSABLE_ENTITY, &json!("invalid_field"))
+        );
+
+        // PATCH: automation needs a daily limit; unknown keys are refused.
+        let field_uri = format!("/v1/fields/{field_id}");
+        let (status, body) = call(
+            &app,
+            "PATCH",
+            &field_uri,
+            Some(&owner),
+            Some(json!({ "automation_enabled": true })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        let (status, body) = call(
+            &app,
+            "PATCH",
+            &field_uri,
+            Some(&owner),
+            Some(json!({ "colour": "green" })),
+        )
+        .await;
+        assert_eq!(
+            (status, &body["error"]["code"]),
+            (StatusCode::UNPROCESSABLE_ENTITY, &json!("invalid_body"))
+        );
+        let (status, patched) = call(
+            &app,
+            "PATCH",
+            &field_uri,
+            Some(&owner),
+            Some(json!({
+                "stage": "tillering", "automation_enabled": true, "max_litres_day": 3000,
+                "thresholds": { "moisture_low": 25, "moisture_high": 35 },
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{patched}");
+        assert_eq!(patched["stage"], "tillering");
+        assert_eq!(patched["automation_enabled"], true);
+        assert_eq!(patched["max_litres_day"], 3000.0);
+        assert_eq!(patched["thresholds"]["moisture_high"], 35.0);
+        assert_eq!(patched["variety"], "jasmine", "untouched");
+        let loop_state = state
+            .store
+            .field_state(Uuid::parse_str(&field_id).expect("uuid"))
+            .await
+            .expect("read")
+            .expect("state");
+        assert!(loop_state.automation_enabled && loop_state.max_litres_day == 3000.0);
+
+        // Pairing: 201 the first time, 200 with a new key after; the key is stored hashed.
+        let devices_uri = format!("/v1/fields/{field_id}/devices");
+        let device_id = Uuid::new_v4();
+        let pair = json!({ "device_id": device_id, "kind": "soil" });
+        let (status, paired) =
+            call(&app, "POST", &devices_uri, Some(&owner), Some(pair.clone())).await;
+        assert_eq!(status, StatusCode::CREATED, "{paired}");
+        assert_eq!(
+            paired["reading_topic"],
+            format!("farm/{farm_id}/device/{device_id}/reading")
+        );
+        let key = paired["device_key"].as_str().expect("key").to_owned();
+        assert_eq!(key.len(), 64);
+        let (status, again) =
+            call(&app, "POST", &devices_uri, Some(&owner), Some(pair.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        let new_key = again["device_key"].as_str().expect("key");
+        assert_ne!(new_key, key);
+        let (hash,): (String,) = raw
+            .query_unpaged(
+                "SELECT key_hash FROM devices WHERE device_id = ?",
+                (device_id,),
+            )
+            .await
+            .expect("devices")
+            .into_rows_result()
+            .expect("rows")
+            .first_row()
+            .expect("row");
+        assert_eq!(hash, auth::token::sha256_hex(new_key));
+        assert_eq!(
+            state
+                .store
+                .device_field(device_id)
+                .await
+                .expect("read")
+                .map(|f| f.to_string()),
+            Some(field_id.clone()),
+            "ingest finds it"
+        );
+
+        raw.query_unpaged(
+            "UPDATE device_status SET last_seen = ?, battery = 3.7 WHERE device_id = ?",
+            (Utc::now(), device_id),
+        )
+        .await
+        .expect("device_status");
+        let (status, body) = call(&app, "GET", &devices_uri, Some(&owner), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["items"][0]["device_id"], device_id.to_string());
+        assert_eq!(body["items"][0]["kind"], "soil");
+        assert!((body["items"][0]["battery"].as_f64().expect("battery") - 3.7).abs() < 1e-3);
+        assert!(body["items"][0]["last_seen"].is_string());
+
+        // Another farmer sees none of it, and cannot take the device.
+        let other_id = Uuid::new_v4();
+        let other = token(&state, other_id, Role::Farmer);
+        for (method, uri, body) in [
+            ("GET", fields_uri.clone(), None),
+            ("POST", fields_uri.clone(), Some(new_field.clone())),
+            (
+                "PATCH",
+                field_uri.clone(),
+                Some(json!({ "stage": "heading" })),
+            ),
+            ("GET", devices_uri.clone(), None),
+            ("POST", devices_uri.clone(), Some(pair.clone())),
+        ] {
+            let (status, _) = call(&app, method, &uri, Some(&other), body).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {uri}");
+        }
+        let (_, farm2) = call(
+            &app,
+            "POST",
+            "/v1/farms",
+            Some(&other),
+            Some(json!({ "name": "Other" })),
+        )
+        .await;
+        let (_, field2) = call(
+            &app,
+            "POST",
+            &format!(
+                "/v1/farms/{}/fields",
+                farm2["farm_id"].as_str().expect("id")
+            ),
+            Some(&other),
+            Some(new_field),
+        )
+        .await;
+        let (status, body) = call(
+            &app,
+            "POST",
+            &format!(
+                "/v1/fields/{}/devices",
+                field2["field_id"].as_str().expect("id")
+            ),
+            Some(&other),
+            Some(pair),
+        )
+        .await;
+        assert_eq!(
+            (status, &body["error"]["code"]),
+            (StatusCode::CONFLICT, &json!("device_taken"))
+        );
+
+        let agronomist = token(&state, Uuid::new_v4(), Role::Agronomist);
+        let (status, _) = call(&app, "GET", "/v1/farms", Some(&agronomist), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = call(&app, "GET", "/v1/farms", None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 }

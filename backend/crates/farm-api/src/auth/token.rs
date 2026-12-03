@@ -66,15 +66,16 @@ impl TokenKeys {
     }
 }
 
-/// A new refresh token: 256 random bits, hex. Only [`refresh_hash`] of it is stored.
-pub fn new_refresh_token() -> String {
+/// A new secret token (refresh token, device key): 256 random bits, hex. Store only
+/// [`sha256_hex`] of it.
+pub fn random_token() -> String {
     let mut bytes = [0u8; 32];
     rand::rng().fill_bytes(&mut bytes);
     hex(&bytes)
 }
 
-/// Storage key for a refresh token. A plain hash is enough: the token is random, not guessable.
-pub fn refresh_hash(token: &str) -> String {
+/// Storage key for a [`random_token`]. A plain hash is enough: the token is random, not guessable.
+pub fn sha256_hex(token: &str) -> String {
     hex(&Sha256::digest(token.as_bytes()))
 }
 
@@ -172,11 +173,11 @@ mod tests {
 
     #[test]
     fn refresh_tokens_are_random_and_hashed() {
-        let (a, b) = (new_refresh_token(), new_refresh_token());
+        let (a, b) = (random_token(), random_token());
         assert_eq!(a.len(), 64);
         assert_ne!(a, b);
-        assert_eq!(refresh_hash(&a), refresh_hash(&a));
-        assert_ne!(refresh_hash(&a), a);
+        assert_eq!(sha256_hex(&a), sha256_hex(&a));
+        assert_ne!(sha256_hex(&a), a);
     }
 
     #[test]

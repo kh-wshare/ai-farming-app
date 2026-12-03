@@ -12,7 +12,7 @@ use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use scylla::{
     client::{session::Session, session_builder::SessionBuilder},
     response::query_result::QueryResult,
-    statement::{Consistency, prepared::PreparedStatement},
+    statement::{Consistency, SerialConsistency, prepared::PreparedStatement},
     value::{CqlTimeuuid, CqlValue, Row},
 };
 use uuid::Uuid;
@@ -316,6 +316,13 @@ pub async fn prepare(
     ps.set_request_timeout(Some(timeout));
     ps.set_is_idempotent(idempotent);
     Ok(ps)
+}
+
+/// Marks a conditional statement (`… IF …`): serial phase in the local datacenter. Prepare it
+/// as not idempotent, so a timed-out LWT, which may have been applied, is never retried.
+pub fn lwt(mut ps: PreparedStatement) -> PreparedStatement {
+    ps.set_serial_consistency(Some(SerialConsistency::LocalSerial));
+    ps
 }
 
 /// Whether a lightweight transaction (`… IF …`) was applied. ScyllaDB returns `[applied]` plus a
