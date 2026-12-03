@@ -18,6 +18,18 @@ OUT="${LOAD_OUT_DIR:-backend/target/loadtest-report}"
 INGEST_METRICS=127.0.0.1:9111
 ENGINE_METRICS=127.0.0.1:9112
 
+# Fail before the build if the containers are down (seed.sh reaches ScyllaDB through compose).
+# Skipped when CQLSH points seed.sh at a database outside docker compose.
+if [[ -z "${CQLSH:-}" ]]; then
+  running=$(docker compose ps --status running --services 2>/dev/null || true)
+  missing=()
+  for svc in scylla mqtt nats; do grep -qx "$svc" <<<"$running" || missing+=("$svc"); done
+  if ((${#missing[@]})); then
+    echo "✗ not running: ${missing[*]}. Start them and apply the schema first: make up schema loadtest"
+    exit 1
+  fi
+fi
+
 BIN=backend/target/loadtest
 echo "→ building (profile loadtest)"
 cargo build --quiet --manifest-path backend/Cargo.toml --profile loadtest \
