@@ -147,6 +147,7 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npm run typecheck
+      - run: npm test
       - name: Bundle check (Android)
         run: npx expo export --platform android --output-dir /tmp/expo-export
         env:
