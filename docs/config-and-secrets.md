@@ -20,7 +20,7 @@ How the services are configured in each environment, and how staging and product
   | `local` (default) | Default to the docker-compose services on `127.0.0.1` | Optional (local containers run without auth) |
   | `staging`, `production` | Must be set; no defaults | Required for ScyllaDB and for each broker the service uses |
 
-- A service is only asked for the brokers it uses. `farm-api` needs only ScyllaDB, plus its own `JWT_SECRET`. `farm-engine` needs ScyllaDB and NATS. `farm-ingest` needs ScyllaDB, MQTT and NATS; its `weather` binary needs ScyllaDB and NATS.
+- A service is only asked for the brokers it uses. `farm-api` needs only ScyllaDB, plus its own `JWT_SECRET`. `farm-engine` needs ScyllaDB, MQTT (valve commands) and NATS. `farm-ingest` needs ScyllaDB, MQTT and NATS; its `weather` binary needs ScyllaDB and NATS.
 - Secrets are held in a `Secret` type whose debug output is `[redacted]`. Logging a `Config` or an error never prints one.
 
 Locally: `cp .env.example .env`. The `make` targets load `.env` automatically.
@@ -36,9 +36,9 @@ Locally: `cp .env.example .env`. The `make` targets load `.env` automatically.
 | `SCYLLA_USERNAME` | all | none | Required. One role per service; farm-migrate's role may change the schema, the services' roles may not |
 | `SCYLLA_PASSWORD_FILE` 🔒 | all | none | Required |
 | `DB_TIMEOUT_MS`, `DB_MAX_IN_FLIGHT` | all | `200`, `256` | Tune per load test |
-| `MQTT_HOST`, `MQTT_PORT` | ingest, loadsim | `127.0.0.1`, `1883` | Host required |
-| `MQTT_USERNAME` | ingest, loadsim | none | Required for ingest |
-| `MQTT_PASSWORD_FILE` 🔒 | ingest | none | Required for ingest |
+| `MQTT_HOST`, `MQTT_PORT` | ingest, engine, loadsim | `127.0.0.1`, `1883` | Host required |
+| `MQTT_USERNAME` | ingest, engine, loadsim | none | Required for ingest and engine |
+| `MQTT_PASSWORD_FILE` 🔒 | ingest, engine | none | Required for ingest and engine |
 | `NATS_URL` | ingest, engine | `nats://127.0.0.1:4222` | Required |
 | `NATS_CREDS_FILE` 🔒 | ingest, engine | none | Required. NATS `.creds` file (user JWT + NKey seed) |
 | `HTTP_ADDR` | api | `0.0.0.0:8080` | Same |
@@ -76,6 +76,7 @@ Choose the store when hosting is decided, and record the choice here.
 - Path: `farm/<env>/<service>/<name>`, e.g. `farm/production/ingest/scylla-password`.
 - Staging and production are **separate** stores or projects, and never share a credential.
 - One credential per service: each service has its own ScyllaDB role, MQTT account and NATS user, with only the permissions it needs.
+  On the broker, `farm-ingest` may only subscribe to `farm/+/device/+/reading`; `farm-engine` may only publish to `farm/+/device/+/command` and subscribe to `farm/+/device/+/ack`.
 - Access: developers can read staging. Production can be read only by the deploy pipeline's workload identity and two named admins. Access is reviewed each quarter.
 
 ### Rotation

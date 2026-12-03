@@ -24,6 +24,7 @@ use uuid::Uuid;
 use crate::{
     memory::Memory,
     safety::{Guard, Verdict},
+    valve::{Command, Valves},
 };
 
 pub const TIMER: Duration = Duration::from_secs(15 * 60);
@@ -36,6 +37,8 @@ pub struct Ctx {
     pub notifier: Arc<dyn Notifier>,
     /// Caps in-flight DB work per worker so a slow cluster causes back-pressure, not a pile-up.
     pub db_permits: Semaphore,
+    /// Sends watering commands to valves; `None` means advice only.
+    pub valves: Option<Arc<Valves>>,
 }
 
 /// Why a loop wakes, and when the event was sent.
@@ -132,12 +135,15 @@ async fn iterate(field_id: Uuid, reason: WakeReason, memory: &mut Memory, ctx: &
             }
         };
         let (devices, area) = tokio::try_join!(store.field_devices(field_id), area)?;
-        let soil = devices
-            .into_iter()
-            .filter(|(_, kind)| kind == "soil")
-            .map(|(id, _)| id)
-            .collect();
-        memory.set_layout(soil, area, now);
+        let of_kind = |k: &str| {
+            devices
+                .iter()
+                .filter(|(_, kind)| kind == k)
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>()
+        };
+        let valve = of_kind("valve").into_iter().min();
+        memory.set_layout(of_kind("soil"), valve, area, now);
     }
 
     // Recall: new readings per device (Q4) and the cell's forecast (Q5), concurrently.
@@ -196,6 +202,15 @@ async fn iterate(field_id: Uuid, reason: WakeReason, memory: &mut Memory, ctx: &
     let verdict = ctx
         .guard
         .check(&state, &forecast, &proposal, water_used_today, now);
+    // A command needs somewhere to go: a valve on the field and the farm in its topic.
+    let target = match (&ctx.valves, state.farm_id, memory.valve()) {
+        (Some(valves), Some(farm_id), Some(device_id)) => Some((valves, farm_id, device_id)),
+        _ => None,
+    };
+    let verdict = match verdict {
+        Verdict::Automate if target.is_none() => Verdict::AdviseOnly { why: "no_valve" },
+        v => v,
+    };
 
     let write_observed = async {
         match observed {
@@ -211,15 +226,13 @@ async fn iterate(field_id: Uuid, reason: WakeReason, memory: &mut Memory, ctx: &
         return Ok(());
     }
 
-    // Act.
-    if verdict == Verdict::Automate
-        && let Proposal::Irrigate { litres, .. } = &proposal
-    {
-        tracing::info!(%field_id, litres, "would send valve command (device path lands in Phase 2)");
-    }
-
-    // Remember.
+    // Remember, then act: the command carries the decision's id.
+    let automate = verdict == Verdict::Automate;
     let (title, reason_text) = match &proposal {
+        Proposal::Irrigate { litres, reason, .. } if automate => (
+            format!("Watering automatically: {litres:.0} L"),
+            reason.clone(),
+        ),
         Proposal::Irrigate { litres, reason, .. } => {
             (format!("Water now: {litres:.0} L"), reason.clone())
         }
@@ -246,6 +259,22 @@ async fn iterate(field_id: Uuid, reason: WakeReason, memory: &mut Memory, ctx: &
         soil_moisture: state.soil_moisture,
     };
     let (decision_id, ()) = tokio::try_join!(store.record_decision(&record, now), write_observed)?;
+
+    if automate
+        && let (Some((valves, farm_id, device_id)), Proposal::Irrigate { litres, .. }) =
+            (target, &proposal)
+    {
+        valves
+            .send(Command {
+                cmd_id: decision_id,
+                field_id,
+                farm_id,
+                device_id,
+                farmer_id: state.farmer_id,
+                litres: *litres,
+            })
+            .await?;
+    }
 
     if let Some(farmer_id) = state.farmer_id {
         ctx.notifier.send(farmer_id, &title, &reason_text).await?;
@@ -298,101 +327,145 @@ mod tests {
         assert!(up.iter().all(|h| h.rain_mm >= 0.0));
     }
 
+    /// A field seeded in a live ScyllaDB: 2 ha of rice, a soil sensor with dry readings, an
+    /// optional valve and a dry 48 h forecast.
+    struct Seeded {
+        store: Store,
+        field_id: Uuid,
+        farmer_id: Uuid,
+        sensor: Uuid,
+        now: DateTime<Utc>,
+    }
+
+    impl Seeded {
+        async fn new(
+            cfg: &farm_common::Config,
+            automation: bool,
+            valve: Option<Uuid>,
+            readings: &[(i64, f32)],
+        ) -> Self {
+            use farm_common::grid::cell_for;
+
+            let store = Store::connect(cfg).await.expect("connect");
+            let db = store.session().clone();
+            let (field_id, farm_id, farmer_id, sensor) = (
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+            );
+            let n = field_id.as_u128();
+            let cell = cell_for(
+                ((n % 1600) as f64 - 800.0) / 10.0 + 0.05,
+                (((n >> 16) % 3600) as f64 - 1800.0) / 10.0 + 0.05,
+            );
+            db.query_unpaged(
+                "INSERT INTO field_state (field_id, farm_id, farmer_id, crop, stage, grid_cell, \
+                 automation_enabled, auto_threshold, max_litres_day, thresholds) \
+                 VALUES (?, ?, ?, 'rice', 'tillering', ?, ?, 0.85, 4000, {'moisture_low': 25.0})",
+                (field_id, farm_id, farmer_id, cell.as_str(), automation),
+            )
+            .await
+            .expect("field_state");
+            db.query_unpaged(
+                "INSERT INTO fields_by_farm (farm_id, field_id, name, crop, area_ha) VALUES (?, ?, 'Test', 'rice', 2.0)",
+                (farm_id, field_id),
+            )
+            .await
+            .expect("fields_by_farm");
+            let devices = std::iter::once((sensor, "soil")).chain(valve.map(|v| (v, "valve")));
+            for (device, kind) in devices {
+                db.query_unpaged(
+                    "INSERT INTO devices_by_field (field_id, device_id, kind) VALUES (?, ?, ?)",
+                    (field_id, device, kind),
+                )
+                .await
+                .expect("devices_by_field");
+            }
+            let start = Utc::now()
+                .with_minute(0)
+                .and_then(|t| t.with_second(0))
+                .and_then(|t| t.with_nanosecond(0))
+                .expect("hour");
+            let dry: Vec<ForecastHour> = (0..48)
+                .map(|i| ForecastHour {
+                    hour: start + chrono::Duration::hours(i),
+                    rain_mm: 0.0,
+                    temp_c: 31.0,
+                    humidity: 60.0,
+                    wind_kmh: 6.0,
+                })
+                .collect();
+            let now = Utc::now();
+            store
+                .write_forecast(&cell, now, &dry)
+                .await
+                .expect("forecast");
+            let seeded = Self {
+                store,
+                field_id,
+                farmer_id,
+                sensor,
+                now,
+            };
+            for &(mins, v) in readings {
+                seeded.reading(mins, v).await;
+            }
+            seeded
+        }
+
+        /// A soil reading `mins` minutes before the seeding time.
+        async fn reading(&self, mins: i64, v: f32) {
+            self.store
+                .insert_reading(
+                    self.sensor,
+                    self.now - chrono::Duration::minutes(mins),
+                    &std::collections::HashMap::from([
+                        ("soil_moisture".to_owned(), v),
+                        ("soil_temp".to_owned(), 27.0),
+                    ]),
+                    Some(3.7),
+                )
+                .await
+                .expect("reading");
+        }
+
+        fn ctx(&self, valves: Option<Arc<Valves>>) -> Ctx {
+            Ctx {
+                store: self.store.clone(),
+                model: Box::new(farm_models::IrrigationBaseline::default()),
+                guard: Guard::default(),
+                notifier: Arc::new(farm_notify::LogNotifier),
+                db_permits: Semaphore::new(4),
+                valves,
+            }
+        }
+    }
+
+    fn test_config(mqtt: bool) -> farm_common::Config {
+        farm_common::Config::from_lookup(farm_common::Uses { mqtt, nats: false }, |key| match key {
+            "DB_TIMEOUT_MS" => std::env::var(key).ok().or_else(|| Some("5000".into())),
+            _ => std::env::var(key).ok(),
+        })
+        .expect("config")
+    }
+
     /// One loop against a live ScyllaDB with the schema applied; ignored by a plain `cargo test`.
     /// Run it with `make it`.
     #[tokio::test]
     #[ignore = "needs ScyllaDB with the schema applied: run `make it`"]
     async fn recalls_readings_and_forecast_and_writes_back() {
-        use std::collections::HashMap;
-
-        use farm_common::{Config, Uses, grid::cell_for};
-        use farm_models::IrrigationBaseline;
-
-        let cfg = Config::from_lookup(Uses::default(), |key| match key {
-            "DB_TIMEOUT_MS" => std::env::var(key).ok().or_else(|| Some("5000".into())),
-            _ => std::env::var(key).ok(),
-        })
-        .expect("config");
-        let store = Store::connect(&cfg).await.expect("connect");
-        let db = store.session().clone();
-        let (field_id, farm_id, farmer_id, device) = (
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-            Uuid::new_v4(),
-        );
-        let n = field_id.as_u128();
-        let cell = cell_for(
-            ((n % 1600) as f64 - 800.0) / 10.0 + 0.05,
-            (((n >> 16) % 3600) as f64 - 1800.0) / 10.0 + 0.05,
-        );
-        db.query_unpaged(
-            "INSERT INTO field_state (field_id, farm_id, farmer_id, crop, stage, grid_cell, \
-             automation_enabled, auto_threshold, max_litres_day, thresholds) \
-             VALUES (?, ?, ?, 'rice', 'tillering', ?, false, 0.85, 4000, {'moisture_low': 25.0})",
-            (field_id, farm_id, farmer_id, cell.as_str()),
-        )
-        .await
-        .expect("field_state");
-        db.query_unpaged(
-            "INSERT INTO fields_by_farm (farm_id, field_id, name, crop, area_ha) VALUES (?, ?, 'Test', 'rice', 2.0)",
-            (farm_id, field_id),
-        )
-        .await
-        .expect("fields_by_farm");
-        db.query_unpaged(
-            "INSERT INTO devices_by_field (field_id, device_id, kind) VALUES (?, ?, 'soil')",
-            (field_id, device),
-        )
-        .await
-        .expect("devices_by_field");
-        let now = Utc::now();
-        let reading = |mins: i64, v: f32| {
-            let store = &store;
-            async move {
-                store
-                    .insert_reading(
-                        device,
-                        now - chrono::Duration::minutes(mins),
-                        &HashMap::from([
-                            ("soil_moisture".to_owned(), v),
-                            ("soil_temp".to_owned(), 27.0),
-                        ]),
-                        Some(3.7),
-                    )
-                    .await
-                    .expect("reading");
-            }
-        };
         // Far enough apart to land in different 15-minute buckets.
-        reading(50, 22.0).await;
-        reading(20, 18.0).await;
-        let start = now
-            .with_minute(0)
-            .and_then(|t| t.with_second(0))
-            .and_then(|t| t.with_nanosecond(0))
-            .expect("hour");
-        let dry: Vec<ForecastHour> = (0..48)
-            .map(|i| ForecastHour {
-                hour: start + chrono::Duration::hours(i),
-                rain_mm: 0.0,
-                temp_c: 31.0,
-                humidity: 60.0,
-                wind_kmh: 6.0,
-            })
-            .collect();
-        store
-            .write_forecast(&cell, now, &dry)
-            .await
-            .expect("forecast");
-
-        let ctx = Ctx {
-            store: store.clone(),
-            model: Box::new(IrrigationBaseline::default()),
-            guard: Guard::default(),
-            notifier: Arc::new(farm_notify::LogNotifier),
-            db_permits: Semaphore::new(4),
-        };
+        let f = Seeded::new(&test_config(false), false, None, &[(50, 22.0), (20, 18.0)]).await;
+        let Seeded {
+            store,
+            field_id,
+            farmer_id,
+            now,
+            ..
+        } = &f;
+        let (store, field_id, farmer_id, now) = (store.clone(), *field_id, *farmer_id, *now);
+        let ctx = f.ctx(None);
         let mut memory = Memory::default();
 
         // Dry soil, dry forecast, 2 ha: irrigate, sized by the real area.
@@ -429,7 +502,7 @@ mod tests {
         assert_eq!(store.feed(farmer_id, 5).await.expect("feed").len(), 1);
 
         // A wet reading arrives: only it is read, and the advice changes to wait.
-        reading(1, 30.0).await;
+        f.reading(1, 30.0).await;
         iterate(field_id, WakeReason::Data, &mut memory, &ctx)
             .await
             .expect("iterate");
@@ -442,5 +515,68 @@ mod tests {
         assert_eq!(state.soil_moisture, Some(30.0));
         assert_eq!(memory.moisture_newest_first(), vec![30.0, 18.0, 22.0]);
         assert_eq!(store.feed(farmer_id, 5).await.expect("feed").len(), 2);
+    }
+
+    /// Automation on: a command only when the field has a valve. Needs MQTT too.
+    #[tokio::test]
+    #[ignore = "needs MQTT and ScyllaDB with the schema applied: run `make it`"]
+    async fn automates_only_when_the_field_has_a_valve() {
+        let cfg = test_config(true);
+        // Three falling readings: confidence 0.92, above the 0.85 opt-in threshold.
+        let falling = [(80, 25.0), (50, 22.0), (20, 18.0)];
+
+        let f = Seeded::new(&cfg, true, None, &falling).await;
+        iterate(
+            f.field_id,
+            WakeReason::Data,
+            &mut Memory::default(),
+            &f.ctx(None),
+        )
+        .await
+        .expect("iterate");
+        let feed = f.store.feed(f.farmer_id, 5).await.expect("feed");
+        assert_eq!(feed[0].title, "Water now: 1100 L", "no valve: advice only");
+
+        let valve = Uuid::new_v4();
+        let f = Seeded::new(&cfg, true, Some(valve), &falling).await;
+        let valves = Valves::connect(
+            &cfg,
+            format!("loop-test-{}", Uuid::new_v4().simple()),
+            f.store.clone(),
+            Arc::new(farm_notify::LogNotifier),
+            crate::valve::Timing::default(),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), valves.ready())
+            .await
+            .expect("subscribed");
+        iterate(
+            f.field_id,
+            WakeReason::Data,
+            &mut Memory::default(),
+            &f.ctx(Some(valves)),
+        )
+        .await
+        .expect("iterate");
+        let feed = f.store.feed(f.farmer_id, 5).await.expect("feed");
+        assert_eq!(feed[0].title, "Watering automatically: 1100 L");
+        let month = farm_common::db::month_key(Utc::now());
+        let commands = f
+            .store
+            .commands(f.field_id, &month, 5)
+            .await
+            .expect("commands");
+        assert_eq!(commands.len(), 1);
+        assert_eq!(
+            commands[0].cmd_id, feed[0].decision_id,
+            "the command carries the decision id"
+        );
+        assert_eq!(
+            (
+                commands[0].device_id,
+                commands[0].litres,
+                commands[0].status.as_str()
+            ),
+            (valve, 1100.0, "sent")
+        );
     }
 }

@@ -23,6 +23,8 @@ pub const DEFAULT_AREA_HA: f32 = 1.0;
 pub struct Memory {
     /// Soil-moisture devices on the field.
     devices: Vec<Uuid>,
+    /// The valve that automated watering commands go to, if the field has one.
+    valve: Option<Uuid>,
     pub area_ha: f32,
     layout_at: Option<DateTime<Utc>>,
     /// Per device: the newest reading time read so far.
@@ -37,17 +39,28 @@ impl Memory {
         self.layout_at.is_none_or(|t| now - t >= LAYOUT_REFRESH)
     }
 
-    /// Sets the field's soil devices and area. A device that is new to the loop is read from
-    /// 24 h back; one that left is forgotten.
-    pub fn set_layout(&mut self, devices: Vec<Uuid>, area_ha: Option<f32>, now: DateTime<Utc>) {
+    /// Sets the field's soil devices, valve and area. A device that is new to the loop is read
+    /// from 24 h back; one that left is forgotten.
+    pub fn set_layout(
+        &mut self,
+        devices: Vec<Uuid>,
+        valve: Option<Uuid>,
+        area_ha: Option<f32>,
+        now: DateTime<Utc>,
+    ) {
         self.seen.retain(|d, _| devices.contains(d));
         self.devices = devices;
+        self.valve = valve;
         self.area_ha = area_ha.filter(|a| *a > 0.0).unwrap_or(DEFAULT_AREA_HA);
         self.layout_at = Some(now);
     }
 
     pub fn devices(&self) -> &[Uuid] {
         &self.devices
+    }
+
+    pub fn valve(&self) -> Option<Uuid> {
+        self.valve
     }
 
     /// Where to resume reading a device: just after its newest reading seen, but never more than
@@ -167,14 +180,17 @@ mod tests {
         let mut mem = Memory::default();
         let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
         assert!(mem.needs_layout(at(6, 0)));
-        mem.set_layout(vec![a, b], None, at(6, 0));
+        mem.set_layout(vec![a, b], None, None, at(6, 0));
         assert_eq!(mem.area_ha, DEFAULT_AREA_HA);
+        assert_eq!(mem.valve(), None);
         assert!(!mem.needs_layout(at(6, 59)));
         assert!(mem.needs_layout(at(7, 0)));
         mem.add(a, at(6, 10), 25.0);
         mem.add(b, at(6, 11), 26.0);
-        mem.set_layout(vec![a], Some(2.5), at(7, 0));
+        let v = Uuid::new_v4();
+        mem.set_layout(vec![a], Some(v), Some(2.5), at(7, 0));
         assert_eq!(mem.area_ha, 2.5);
+        assert_eq!(mem.valve(), Some(v));
         assert_eq!(mem.since(b, at(7, 0)), at(7, 0) - WINDOW, "b left");
         assert_eq!(mem.since(a, at(7, 0)), at(6, 10), "a kept");
     }

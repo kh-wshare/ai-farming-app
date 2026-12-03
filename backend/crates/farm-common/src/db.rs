@@ -49,6 +49,11 @@ struct Statements {
     get_readings_since: PreparedStatement,
     get_water_today: PreparedStatement,
     update_field_observed: PreparedStatement,
+    insert_command: PreparedStatement,
+    update_command: PreparedStatement,
+    get_commands: PreparedStatement,
+    incr_water: PreparedStatement,
+    incr_alerts: PreparedStatement,
 }
 
 /// One item in a farmer's recommendations feed.
@@ -61,6 +66,29 @@ pub struct FeedItem {
     pub reason: String,
     pub confidence: f32,
     pub status: String,
+}
+
+/// A valve command as stored in `valve_commands` (FR-11).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommandRow {
+    pub cmd_id: Uuid,
+    pub device_id: Uuid,
+    pub litres: f32,
+    pub status: String,
+    pub attempts: i32,
+    pub sent_at: DateTime<Utc>,
+    pub acked_at: Option<DateTime<Utc>>,
+    pub litres_delivered: Option<f32>,
+}
+
+/// How a valve command ended.
+#[derive(Debug, Clone, Copy)]
+pub struct CommandEnd<'a> {
+    /// `done`, `failed`, `expired` or `no_ack`.
+    pub status: &'a str,
+    pub attempts: i32,
+    pub acked_at: Option<DateTime<Utc>>,
+    pub litres_delivered: Option<f32>,
 }
 
 /// Everything recorded about one decision (tech spec §3.5).
@@ -142,6 +170,20 @@ impl Store {
                 "SELECT water_litres FROM field_counters WHERE field_id = ? AND day = ?").await?,
             update_field_observed: prepare(&session, t, Consistency::LocalQuorum, true,
                 "UPDATE field_state SET soil_moisture = ?, last_reading_at = ? WHERE field_id = ?").await?,
+            insert_command: prepare(&session, t, Consistency::LocalQuorum, true,
+                "INSERT INTO valve_commands (field_id, month, cmd_id, device_id, litres, status, attempts, \
+                 sent_at, expires_at) VALUES (?, ?, ?, ?, ?, 'sent', 1, ?, ?)").await?,
+            update_command: prepare(&session, t, Consistency::LocalQuorum, true,
+                "UPDATE valve_commands SET status = ?, attempts = ?, acked_at = ?, litres_delivered = ? \
+                 WHERE field_id = ? AND month = ? AND cmd_id = ?").await?,
+            get_commands: prepare(&session, t, Consistency::LocalOne, true,
+                "SELECT cmd_id, device_id, litres, status, attempts, sent_at, acked_at, litres_delivered \
+                 FROM valve_commands WHERE field_id = ? AND month = ? LIMIT ?").await?,
+            incr_water: prepare(&session, t, Consistency::LocalQuorum, false,
+                "UPDATE field_counters SET water_litres = water_litres + ?, actions_taken = actions_taken + 1 \
+                 WHERE field_id = ? AND day = ?").await?,
+            incr_alerts: prepare(&session, t, Consistency::LocalQuorum, false,
+                "UPDATE field_counters SET alerts_sent = alerts_sent + 1 WHERE field_id = ? AND day = ?").await?,
         };
 
         tracing::info!(nodes = ?cfg.scylla_nodes, keyspace = %cfg.scylla_keyspace, "connected to ScyllaDB");
@@ -296,6 +338,120 @@ impl Store {
                 .await?;
         }
         Ok(decision_id)
+    }
+
+    /// Records a valve command as sent (attempt 1). `cmd_id` is a timeuuid (the decision_id).
+    pub async fn insert_command(
+        &self,
+        field_id: Uuid,
+        cmd_id: Uuid,
+        device_id: Uuid,
+        litres: f32,
+        sent_at: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> Result<()> {
+        self.session
+            .execute_unpaged(
+                &self.q.insert_command,
+                (
+                    field_id,
+                    command_month(cmd_id, sent_at),
+                    CqlTimeuuid::from(cmd_id),
+                    device_id,
+                    litres,
+                    sent_at,
+                    expires_at,
+                ),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Records how a command ended: the valve's answer, or `no_ack`.
+    pub async fn finish_command(
+        &self,
+        field_id: Uuid,
+        cmd_id: Uuid,
+        sent_at: DateTime<Utc>,
+        end: &CommandEnd<'_>,
+    ) -> Result<()> {
+        self.session
+            .execute_unpaged(
+                &self.q.update_command,
+                (
+                    end.status,
+                    end.attempts,
+                    end.acked_at,
+                    end.litres_delivered,
+                    field_id,
+                    command_month(cmd_id, sent_at),
+                    CqlTimeuuid::from(cmd_id),
+                ),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// A field's commands sent in `month` (`YYYY-MM`), newest first.
+    pub async fn commands(
+        &self,
+        field_id: Uuid,
+        month: &str,
+        limit: i32,
+    ) -> Result<Vec<CommandRow>> {
+        type Row = (
+            CqlTimeuuid,
+            Uuid,
+            Option<f32>,
+            Option<String>,
+            Option<i32>,
+            Option<DateTime<Utc>>,
+            Option<DateTime<Utc>>,
+            Option<f32>,
+        );
+        let rows = self
+            .session
+            .execute_unpaged(&self.q.get_commands, (field_id, month, limit))
+            .await?
+            .into_rows_result()?;
+        rows.rows::<Row>()?
+            .map(|r| {
+                let r = r?;
+                Ok(CommandRow {
+                    cmd_id: r.0.into(),
+                    device_id: r.1,
+                    litres: r.2.unwrap_or(0.0),
+                    status: r.3.unwrap_or_default(),
+                    attempts: r.4.unwrap_or(0),
+                    sent_at: r.5.unwrap_or_default(),
+                    acked_at: r.6,
+                    litres_delivered: r.7,
+                })
+            })
+            .collect()
+    }
+
+    /// Water a valve delivered, counted towards the daily cap, plus one action taken.
+    /// A counter: never retried automatically.
+    pub async fn count_watering(
+        &self,
+        field_id: Uuid,
+        litres: f32,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        let litres = Counter(litres.max(0.0).round() as i64);
+        self.session
+            .execute_unpaged(&self.q.incr_water, (litres, field_id, now.date_naive()))
+            .await?;
+        Ok(())
+    }
+
+    /// One alert sent to the farmer (a counter: never retried automatically).
+    pub async fn count_alert(&self, field_id: Uuid, now: DateTime<Utc>) -> Result<()> {
+        self.session
+            .execute_unpaged(&self.q.incr_alerts, (field_id, now.date_naive()))
+            .await?;
+        Ok(())
     }
 
     /// Q5: the newest forecast for a cell, as `(forecast_at, hours oldest first)`.
@@ -540,6 +696,18 @@ pub fn lwt_applied(result: QueryResult) -> Result<bool> {
 /// `'2026-12'` style bucket used by `decision_log`.
 pub fn month_key(t: DateTime<Utc>) -> String {
     format!("{:04}-{:02}", t.year(), t.month())
+}
+
+/// The `valve_commands` month of a command: from its timeuuid, else when it was sent.
+fn command_month(cmd_id: Uuid, sent_at: DateTime<Utc>) -> String {
+    let t = cmd_id
+        .get_timestamp()
+        .and_then(|ts| {
+            let (secs, nanos) = ts.to_unix();
+            DateTime::from_timestamp(i64::try_from(secs).ok()?, nanos)
+        })
+        .unwrap_or(sent_at);
+    month_key(t)
 }
 
 /// Version-1 (time-based) UUID for `timeuuid` columns.

@@ -584,6 +584,8 @@ dependencies = [
  "farm-notify",
  "futures",
  "metrics",
+ "rumqttc",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",
