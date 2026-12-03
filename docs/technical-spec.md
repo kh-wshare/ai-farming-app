@@ -414,6 +414,8 @@ Driver settings: token-aware + shard-aware load balancing, prepared statements c
 
 Conventions: JSON, `snake_case`, ISO 8601 UTC timestamps, cursor pagination, `Idempotency-Key` header on POSTs, errors as `{"error": {"code": "...", "message": "..."}}`, gzip on responses.
 
+**Offline (FR-17, NFR-09).** The app keeps the last feed, the last state of each field the farmer opened, and a queue of answers given offline. It shows saved data with the time it was saved and sends the queue in order when it is back online. Only the latest answer to each decision is queued. All of it is per farmer and deleted on sign-out. Payloads stay under 50 KB before gzip: feed titles are cut to 60 characters and reasons to 160 when written (the decision log keeps the full reason), so a full page of 50 items is about 46 KB even in Khmer. A unit test checks this.
+
 ## 7. AI and model integration
 
 | Model | Type | Runs | Input | Output | Latency budget (p99) |
