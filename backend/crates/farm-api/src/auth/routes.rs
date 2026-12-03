@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     otp::{self, CODE_TTL, MAX_ATTEMPTS, RESEND_AFTER},
     store::User,
-    token::{ACCESS_TTL, REFRESH_TTL, new_refresh_token, refresh_hash},
+    token::{ACCESS_TTL, REFRESH_TTL, random_token, sha256_hex},
 };
 use crate::{AppState, error::ApiError};
 
@@ -223,7 +223,7 @@ pub async fn refresh(
             "Sign in again",
         )
     };
-    let hash = refresh_hash(req.refresh_token.trim());
+    let hash = sha256_hex(req.refresh_token.trim());
     let Some(user_id) = app.auth.store.take_refresh(&hash, now).await? else {
         return Err(invalid());
     };
@@ -237,11 +237,11 @@ pub async fn refresh(
 
 async fn new_session(app: &AppState, user: User, now: DateTime<Utc>) -> Result<Session, ApiError> {
     let access_token = app.auth.tokens.issue(user.user_id, user.role, now)?;
-    let refresh_token = new_refresh_token();
+    let refresh_token = random_token();
     app.auth
         .store
         .put_refresh(
-            &refresh_hash(&refresh_token),
+            &sha256_hex(&refresh_token),
             user.user_id,
             now,
             now + REFRESH_TTL,

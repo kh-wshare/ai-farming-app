@@ -183,7 +183,7 @@ CREATE TABLE farm.field_state (
   farmer_id          uuid,
   crop               text,
   stage              text,
-  grid_cell          text,          -- weather lookup key
+  grid_cell          text,          -- weather lookup key: '<floor(lat×10)>:<floor(lon×10)>', e.g. '115:1049'
   region_id          text,
   soil_moisture      float,
   last_reading_at    timestamp,
@@ -360,8 +360,8 @@ Driver settings: token-aware + shard-aware load balancing, prepared statements c
 | POST | `/v1/auth/refresh` | Swap a refresh token (single use, 30 days) for a new JWT + refresh token | public |
 | GET / POST | `/v1/farms` | List / create farms | farmer, manager |
 | GET / POST | `/v1/farms/{farm_id}/fields` | List / create fields | farmer, manager |
-| PATCH | `/v1/fields/{field_id}` | Update crop, stage, thresholds, automation opt-in | farmer, manager |
-| POST | `/v1/fields/{field_id}/devices` | Pair a device (QR code) | farmer, manager |
+| PATCH | `/v1/fields/{field_id}` | Update crop, stage, thresholds, automation opt-in (needs `max_litres_day` > 0) | farmer, manager |
+| GET / POST | `/v1/fields/{field_id}/devices` | List devices with last-seen and battery / pair a device (QR code); the device key is returned once | farmer, manager |
 | GET | `/v1/fields/{field_id}/state` | Current state + last decision | farmer, manager, agronomist |
 | POST | `/v1/fields/{field_id}/readings` | Manual reading (no sensor) | farmer |
 | GET | `/v1/feed?cursor=` | Recommendations feed (paged, < 50 KB) | farmer, manager |

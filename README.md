@@ -86,7 +86,7 @@ This is the Phase 1 scaffold. What works and what's next:
 | --- | --- | --- |
 | Ingest | MQTT intake, validation, de-dup by key, readings stored, wake events | HTTPS intake, gateway replay, per-device auth |
 | Engine | Rendezvous scheduler, per-field loops with coalescing and back-pressure, baseline irrigation model, safety guard, decision log + counters + feed | Read 24 h readings and forecast (Q4/Q5), NATS KV heartbeats, valve commands |
-| API | `/health`; phone sign-in (SMS code, 15-min JWT, rotating refresh tokens, roles); field state and farmer feed scoped to the signed-in user | SMS gateway for codes, farms/fields/devices, feedback, overrides, photos, assistant |
+| API | `/health`; phone sign-in (SMS code, 15-min JWT, rotating refresh tokens, roles); farms, fields (boundary, area, weather cell) and device pairing; field state and farmer feed scoped to the signed-in user | SMS gateway for codes, unpairing devices, feedback, overrides, photos, assistant |
 | Web | HeroUI v3 dashboard shell with summary and review queue (sample data) | Live review queue, outbreaks, device health |
 | Mobile | Expo + HeroUI Native, 5 tabs. Sign in (phone + SMS code, language picker: English, Khmer draft) and Home (weather, today's advice, fields) built from the design; optional demo sign-in for running without farm-api | Token refresh in the app, weather and field-list API, remaining screens |
 
