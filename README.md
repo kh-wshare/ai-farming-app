@@ -84,7 +84,7 @@ This is the Phase 1 scaffold. What works and what's next:
 
 | Area | Now | Next (Trello) |
 | --- | --- | --- |
-| Ingest | MQTT intake, validation, de-dup by key, readings stored, wake events | HTTPS intake, gateway replay, per-device auth |
+| Ingest | MQTT intake, validation, de-dup by key, readings stored, wake events; hourly Open-Meteo forecasts per grid cell (`make weather`) that wake loops when rain or temperature changes | HTTPS intake, gateway replay, per-device auth, a standby weather puller |
 | Engine | Rendezvous scheduler, per-field loops with coalescing and back-pressure, baseline irrigation model, safety guard, decision log + counters + feed | Read 24 h readings and forecast (Q4/Q5), NATS KV heartbeats, valve commands |
 | API | `/health`; phone sign-in (SMS code, 15-min JWT, rotating refresh tokens, roles); farms, fields (boundary, area, weather cell) and device pairing; field state and farmer feed scoped to the signed-in user | SMS gateway for codes, unpairing devices, feedback, overrides, photos, assistant |
 | Web | HeroUI v3 dashboard shell with summary and review queue (sample data) | Live review queue, outbreaks, device health |
