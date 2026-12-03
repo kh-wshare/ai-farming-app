@@ -57,7 +57,7 @@ test: ## Lint, unit tests and builds, same as CI (no database needed)
 	cd web && npm run lint && npm run build
 	cd mobile && npm run lint && npm run typecheck
 
-it: ## Integration tests against local ScyllaDB (after `make up schema`)
+it: ## Integration tests against local ScyllaDB and MQTT (after `make up schema`)
 	cd backend && cargo test --workspace -- --ignored
 
 loadtest: ## CI load test with pass/fail gates (after `make up schema`; LOAD_* to tune)

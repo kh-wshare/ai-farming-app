@@ -50,14 +50,15 @@ jobs:
         working-directory: backend
 
   integration:
-    name: Backend · integration tests (ScyllaDB)
+    name: Backend · integration tests (ScyllaDB, MQTT)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       # Same containers as local development (docker-compose.yml); ScyllaDB boots while we compile.
-      - name: Start ScyllaDB
-        run: docker compose up -d scylla
+      # MQTT is for the valve command tests.
+      - name: Start ScyllaDB and MQTT
+        run: docker compose up -d scylla mqtt
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -69,15 +70,15 @@ jobs:
         working-directory: backend
       - name: Wait for ScyllaDB and apply schema/
         run: |
-          docker compose up -d --wait scylla
+          docker compose up -d --wait scylla mqtt
           backend/target/debug/farm-migrate
           backend/target/debug/farm-migrate status
       - name: Integration tests
         run: cargo test --workspace -- --ignored
         working-directory: backend
-      - name: ScyllaDB logs
+      - name: ScyllaDB and MQTT logs
         if: failure()
-        run: docker compose logs --tail 200 scylla
+        run: docker compose logs --tail 200 scylla mqtt
 
   loadtest:
     name: Backend · load test
