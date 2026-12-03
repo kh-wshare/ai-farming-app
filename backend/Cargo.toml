@@ -44,6 +44,10 @@ rumqttc = { version = "0.25", default-features = false }
 async-nats = "0.53"
 rand = "0.9"
 sha2 = "0.10"
+hmac = "0.12"
+# HS256 only. Without default features: no PEM parsing. 10.x+ needs a crypto backend whose
+# rust_crypto option pulls in the rsa crate (RUSTSEC-2023-0071); 9.x signs with ring.
+jsonwebtoken = { version = "9.3", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
