@@ -568,10 +568,12 @@ Sensor data per day = rows/s × 86,400 × 100 B
 | Integration | Services against a real ScyllaDB container | `testcontainers` |
 | Contract | REST and MQTT payloads | JSON schema tests, OpenAPI |
 | Model | Offline accuracy, bias by crop/region, regression on a fixed test set | Python training pipeline |
-| Load | p99 vs loop count at 1×, 2×, 10× | `farm-loadsim`, Grafana |
+| Load | p99 loop lag and DB latency vs loop count (50 → 1,000 → 10,000) | `farm-loadsim` + `valve-sim`, `make loadtest-sweep`, Grafana |
 | Chaos | Kill a Scylla node, kill an engine worker, broker restart during load | Scripts + game days |
 
 **Release gate:** load test at 2× current production loop count with DB p99 read < 5 ms / write < 3 ms and loop p99 < 2 s; p99 may not rise more than 20% versus the previous release.
+
+**Simulated traffic.** `farm-loadsim` spreads each round of readings evenly over the interval (real sensors are not synchronised) and lets each sensor's moisture drift slowly, so decisions change about as often as in a field. With valves on, every field gets one and `valve-sim` answers each command with `done`. The engine and ingest export `db_query_seconds{op="read"|"write"}`, timed around every prepared statement, for the DB gates.
 
 ## 13. Monitoring and SLOs
 

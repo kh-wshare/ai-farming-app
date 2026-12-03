@@ -12,6 +12,7 @@ use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use scylla::{
     client::{session::Session, session_builder::SessionBuilder},
     response::query_result::QueryResult,
+    serialize::row::SerializeRow,
     statement::{Consistency, SerialConsistency, prepared::PreparedStatement},
     value::{Counter, CqlTimeuuid, CqlValue, Row},
 };
@@ -193,6 +194,20 @@ impl Store {
         })
     }
 
+    /// Runs a prepared statement and records its latency in `db_query_seconds{op="read"|"write"}`,
+    /// which the load test gates on (tech spec §12: p99 read < 5 ms, write < 3 ms).
+    async fn exec(&self, ps: &PreparedStatement, values: impl SerializeRow) -> Result<QueryResult> {
+        let op = if ps.get_statement().trim_start().starts_with("SELECT") {
+            "read"
+        } else {
+            "write"
+        };
+        let started = std::time::Instant::now();
+        let result = self.session.execute_unpaged(ps, values).await;
+        metrics::histogram!("db_query_seconds", "op" => op).record(started.elapsed().as_secs_f64());
+        Ok(result?)
+    }
+
     /// The session, for a service that prepares statements of its own (farm-api's sign-in).
     pub fn session(&self) -> &Arc<Session> {
         &self.session
@@ -216,8 +231,7 @@ impl Store {
             Option<HashMap<String, f32>>,
         );
         let rows = self
-            .session
-            .execute_unpaged(&self.q.get_field_state, (field_id,))
+            .exec(&self.q.get_field_state, (field_id,))
             .await?
             .into_rows_result()?;
         let Some(r) = rows.maybe_first_row::<Row>()? else {
@@ -243,8 +257,7 @@ impl Store {
     /// Which field a device belongs to (cached by callers).
     pub async fn device_field(&self, device_id: Uuid) -> Result<Option<Uuid>> {
         let rows = self
-            .session
-            .execute_unpaged(&self.q.get_device_field, (device_id,))
+            .exec(&self.q.get_device_field, (device_id,))
             .await?
             .into_rows_result()?;
         Ok(rows
@@ -262,23 +275,20 @@ impl Store {
     ) -> Result<()> {
         let day = ts.date_naive();
         for (metric, value) in metrics {
-            self.session
-                .execute_unpaged(
-                    &self.q.insert_reading,
-                    (device_id, day, ts, metric.as_str(), *value),
-                )
-                .await?;
+            self.exec(
+                &self.q.insert_reading,
+                (device_id, day, ts, metric.as_str(), *value),
+            )
+            .await?;
         }
-        self.session
-            .execute_unpaged(&self.q.update_device_seen, (ts, battery, device_id))
+        self.exec(&self.q.update_device_seen, (ts, battery, device_id))
             .await?;
         Ok(())
     }
 
     /// Counts an evaluation that produced no change (tech spec §3.5).
     pub async fn count_evaluation(&self, field_id: Uuid, now: DateTime<Utc>) -> Result<()> {
-        self.session
-            .execute_unpaged(&self.q.incr_evaluations, (field_id, now.date_naive()))
+        self.exec(&self.q.incr_evaluations, (field_id, now.date_naive()))
             .await?;
         Ok(())
     }
@@ -295,7 +305,7 @@ impl Store {
         let month = month_key(now);
         let day: NaiveDate = now.date_naive();
 
-        let log = self.session.execute_unpaged(
+        let log = self.exec(
             &self.q.insert_decision,
             (
                 d.field_id,
@@ -309,33 +319,30 @@ impl Store {
                 d.guard_result,
             ),
         );
-        let state = self.session.execute_unpaged(
+        let state = self.exec(
             &self.q.update_field_decision,
             (d.kind, tid, now, d.soil_moisture, d.field_id),
         );
-        let counter = self
-            .session
-            .execute_unpaged(&self.q.incr_decisions, (d.field_id, day));
+        let counter = self.exec(&self.q.incr_decisions, (d.field_id, day));
         let (a, b, c) = tokio::join!(log, state, counter);
         a?;
         b?;
         c?;
 
         if let Some(farmer_id) = d.farmer_id {
-            self.session
-                .execute_unpaged(
-                    &self.q.insert_feed,
-                    (
-                        farmer_id,
-                        tid,
-                        d.field_id,
-                        tid,
-                        d.title.as_str(),
-                        d.reason.as_str(),
-                        d.confidence,
-                    ),
-                )
-                .await?;
+            self.exec(
+                &self.q.insert_feed,
+                (
+                    farmer_id,
+                    tid,
+                    d.field_id,
+                    tid,
+                    d.title.as_str(),
+                    d.reason.as_str(),
+                    d.confidence,
+                ),
+            )
+            .await?;
         }
         Ok(decision_id)
     }
@@ -350,20 +357,19 @@ impl Store {
         sent_at: DateTime<Utc>,
         expires_at: DateTime<Utc>,
     ) -> Result<()> {
-        self.session
-            .execute_unpaged(
-                &self.q.insert_command,
-                (
-                    field_id,
-                    command_month(cmd_id, sent_at),
-                    CqlTimeuuid::from(cmd_id),
-                    device_id,
-                    litres,
-                    sent_at,
-                    expires_at,
-                ),
-            )
-            .await?;
+        self.exec(
+            &self.q.insert_command,
+            (
+                field_id,
+                command_month(cmd_id, sent_at),
+                CqlTimeuuid::from(cmd_id),
+                device_id,
+                litres,
+                sent_at,
+                expires_at,
+            ),
+        )
+        .await?;
         Ok(())
     }
 
@@ -375,20 +381,19 @@ impl Store {
         sent_at: DateTime<Utc>,
         end: &CommandEnd<'_>,
     ) -> Result<()> {
-        self.session
-            .execute_unpaged(
-                &self.q.update_command,
-                (
-                    end.status,
-                    end.attempts,
-                    end.acked_at,
-                    end.litres_delivered,
-                    field_id,
-                    command_month(cmd_id, sent_at),
-                    CqlTimeuuid::from(cmd_id),
-                ),
-            )
-            .await?;
+        self.exec(
+            &self.q.update_command,
+            (
+                end.status,
+                end.attempts,
+                end.acked_at,
+                end.litres_delivered,
+                field_id,
+                command_month(cmd_id, sent_at),
+                CqlTimeuuid::from(cmd_id),
+            ),
+        )
+        .await?;
         Ok(())
     }
 
@@ -410,8 +415,7 @@ impl Store {
             Option<f32>,
         );
         let rows = self
-            .session
-            .execute_unpaged(&self.q.get_commands, (field_id, month, limit))
+            .exec(&self.q.get_commands, (field_id, month, limit))
             .await?
             .into_rows_result()?;
         rows.rows::<Row>()?
@@ -440,16 +444,14 @@ impl Store {
         now: DateTime<Utc>,
     ) -> Result<()> {
         let litres = Counter(litres.max(0.0).round() as i64);
-        self.session
-            .execute_unpaged(&self.q.incr_water, (litres, field_id, now.date_naive()))
+        self.exec(&self.q.incr_water, (litres, field_id, now.date_naive()))
             .await?;
         Ok(())
     }
 
     /// One alert sent to the farmer (a counter: never retried automatically).
     pub async fn count_alert(&self, field_id: Uuid, now: DateTime<Utc>) -> Result<()> {
-        self.session
-            .execute_unpaged(&self.q.incr_alerts, (field_id, now.date_naive()))
+        self.exec(&self.q.incr_alerts, (field_id, now.date_naive()))
             .await?;
         Ok(())
     }
@@ -468,8 +470,7 @@ impl Store {
             Option<f32>,
         );
         let rows = self
-            .session
-            .execute_unpaged(&self.q.get_forecast, (grid_cell,))
+            .exec(&self.q.get_forecast, (grid_cell,))
             .await?
             .into_rows_result()?;
         let mut newest = None;
@@ -499,7 +500,7 @@ impl Store {
         hours: &[ForecastHour],
     ) -> Result<()> {
         let writes = hours.iter().map(|h| {
-            self.session.execute_unpaged(
+            self.exec(
                 &self.q.insert_forecast,
                 (
                     grid_cell,
@@ -519,8 +520,7 @@ impl Store {
     /// The grid cells listed in one `weather_cells` shard.
     pub async fn weather_cells(&self, shard: i32) -> Result<Vec<String>> {
         let rows = self
-            .session
-            .execute_unpaged(&self.q.list_cells, (shard,))
+            .exec(&self.q.list_cells, (shard,))
             .await?
             .into_rows_result()?;
         Ok(rows
@@ -532,8 +532,7 @@ impl Store {
     /// Q13: every field in a grid cell (weather fan-out).
     pub async fn fields_in_cell(&self, grid_cell: &str) -> Result<Vec<Uuid>> {
         let rows = self
-            .session
-            .execute_unpaged(&self.q.fields_in_cell, (grid_cell,))
+            .exec(&self.q.fields_in_cell, (grid_cell,))
             .await?
             .into_rows_result()?;
         Ok(rows
@@ -545,8 +544,7 @@ impl Store {
     /// Devices paired with a field, as `(device_id, kind)`.
     pub async fn field_devices(&self, field_id: Uuid) -> Result<Vec<(Uuid, String)>> {
         let rows = self
-            .session
-            .execute_unpaged(&self.q.get_field_devices, (field_id,))
+            .exec(&self.q.get_field_devices, (field_id,))
             .await?
             .into_rows_result()?;
         let mut out = Vec::new();
@@ -560,8 +558,7 @@ impl Store {
     /// A field's area in hectares, from its details row.
     pub async fn field_area(&self, farm_id: Uuid, field_id: Uuid) -> Result<Option<f32>> {
         let rows = self
-            .session
-            .execute_unpaged(&self.q.get_field_area, (farm_id, field_id))
+            .exec(&self.q.get_field_area, (farm_id, field_id))
             .await?
             .into_rows_result()?;
         Ok(rows.maybe_first_row::<(Option<f32>,)>()?.and_then(|(a,)| a))
@@ -575,8 +572,7 @@ impl Store {
         since: DateTime<Utc>,
     ) -> Result<Vec<(DateTime<Utc>, String, f32)>> {
         let rows = self
-            .session
-            .execute_unpaged(&self.q.get_readings_since, (device_id, day, since))
+            .exec(&self.q.get_readings_since, (device_id, day, since))
             .await?
             .into_rows_result()?;
         let mut out = Vec::new();
@@ -592,8 +588,7 @@ impl Store {
     /// Litres of water already given to a field on `day` (the safety guard's daily cap).
     pub async fn water_used(&self, field_id: Uuid, day: NaiveDate) -> Result<f32> {
         let rows = self
-            .session
-            .execute_unpaged(&self.q.get_water_today, (field_id, day))
+            .exec(&self.q.get_water_today, (field_id, day))
             .await?
             .into_rows_result()?;
         Ok(rows
@@ -609,12 +604,11 @@ impl Store {
         soil_moisture: f32,
         last_reading_at: DateTime<Utc>,
     ) -> Result<()> {
-        self.session
-            .execute_unpaged(
-                &self.q.update_field_observed,
-                (soil_moisture, last_reading_at, field_id),
-            )
-            .await?;
+        self.exec(
+            &self.q.update_field_observed,
+            (soil_moisture, last_reading_at, field_id),
+        )
+        .await?;
         Ok(())
     }
 
@@ -630,8 +624,7 @@ impl Store {
             Option<String>,
         );
         let rows = self
-            .session
-            .execute_unpaged(&self.q.get_feed, (farmer_id, limit))
+            .exec(&self.q.get_feed, (farmer_id, limit))
             .await?
             .into_rows_result()?;
         let mut out = Vec::new();

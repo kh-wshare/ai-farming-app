@@ -19,6 +19,8 @@ use uuid::Uuid;
 
 /// Readings more than this far from server time are rejected (tech spec §9, clock skew).
 const MAX_SKEW_SECS: i64 = 600;
+/// Shared subscription: several ingest instances split the stream between them.
+const READINGS: &str = "$share/ingest/farm/+/device/+/reading";
 /// Readings handled at once. Each one waits on ScyllaDB and NATS, so handling them one by one
 /// caps an instance at a few hundred readings a second; when all slots are busy the MQTT loop
 /// stops reading and the broker holds the rest.
@@ -48,10 +50,6 @@ async fn main() -> Result<()> {
         opts.set_credentials(&auth.username, auth.password.expose());
     }
     let (client, mut events) = AsyncClient::new(opts, 1024);
-    // Shared subscription: several ingest instances split the stream between them.
-    client
-        .subscribe("$share/ingest/farm/+/device/+/reading", QoS::AtLeastOnce)
-        .await?;
     tracing::info!(host = %cfg.mqtt_host, port = cfg.mqtt_port, "ingest ready");
 
     let device_fields = DeviceFields::default();
@@ -66,8 +64,15 @@ async fn main() -> Result<()> {
                 continue;
             }
         };
-        let Event::Incoming(Packet::Publish(p)) = event else {
-            continue;
+        let p = match event {
+            // A clean session forgets subscriptions, so subscribe on every (re)connect, not once.
+            Event::Incoming(Packet::ConnAck(_)) => {
+                client.try_subscribe(READINGS, QoS::AtLeastOnce)?;
+                tracing::info!(topic = READINGS, "subscribed");
+                continue;
+            }
+            Event::Incoming(Packet::Publish(p)) => p,
+            _ => continue,
         };
 
         let slot = slots.clone().acquire_owned().await?;

@@ -5,7 +5,7 @@ ifneq (,$(wildcard .env))
 include .env
 export
 endif
-.PHONY: help install up down schema schema-status seed ingest weather engine api loadsim web mobile test it loadtest lint
+.PHONY: help install up down schema schema-status seed ingest weather engine api loadsim web mobile test it loadtest loadtest-sweep lint
 
 help: ## List commands
 	@grep -hE '^[a-z-]+:.*##' $(firstword $(MAKEFILE_LIST)) | awk -F':.*## ' '{printf "  %-10s %s\n", $$1, $$2}'
@@ -62,3 +62,6 @@ it: ## Integration tests against local ScyllaDB and MQTT (after `make up schema`
 
 loadtest: ## CI load test with pass/fail gates (after `make up schema`; LOAD_* to tune)
 	scripts/loadtest.sh
+
+loadtest-sweep: ## Scale sweep 50 → 1,000 → 10,000 loops with a p99 chart (after `make up schema`; ~20 min)
+	scripts/loadtest-sweep.sh
