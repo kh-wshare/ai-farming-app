@@ -15,6 +15,9 @@ DURATION="${LOAD_DURATION_SECS:-60}"
 MIN_STORED="${LOAD_MIN_STORED:-0.99}"          # share of acknowledged readings ingest must store
 MAX_LOOP_P99="${LOAD_MAX_LOOP_P99_SECS:-2}"    # loop p99 limit from the release gate
 MAX_R2D_P99="${LOAD_MAX_R2D_P99_SECS:-2}"      # reading → decision p99 limit (NFR-02)
+VALVES="${LOAD_VALVES:-1}"                      # 1: every field gets a valve, answered by valve-sim
+MAX_DB_READ_P99_MS="${LOAD_MAX_DB_READ_P99_MS:-}"   # DB p99 limits; empty = report only (staging
+MAX_DB_WRITE_P99_MS="${LOAD_MAX_DB_WRITE_P99_MS:-}" # release gate: 5 ms read, 3 ms write)
 OUT="${LOAD_OUT_DIR:-backend/target/loadtest-report}"
 INGEST_METRICS=127.0.0.1:9111
 ENGINE_METRICS=127.0.0.1:9112
@@ -31,6 +34,15 @@ if [[ -z "${CQLSH:-}" ]]; then
   fi
 fi
 
+# Another ingest joins the same shared MQTT subscription and takes a share of the readings;
+# another engine runs loops and answers acks. Either skews the numbers, so refuse to start.
+others=$(pgrep -fl 'farm-(ingest|engine)( |$)' || true)
+if [[ -n "$others" ]]; then
+  echo "✗ another farm-ingest or farm-engine is running; stop it first (e.g. Ctrl-C on make ingest):"
+  echo "$others"
+  exit 1
+fi
+
 BIN=backend/target/loadtest
 echo "→ building (profile loadtest)"
 cargo build --quiet --manifest-path backend/Cargo.toml --profile loadtest \
@@ -39,8 +51,8 @@ cargo build --quiet --manifest-path backend/Cargo.toml --profile loadtest \
 rm -rf "$OUT" && mkdir -p "$OUT"
 CSV="$OUT/devices.csv"
 echo "→ $FIELDS fields × $PER_FIELD devices"
-SIM_FIELDS="$FIELDS" SIM_DEVICES_PER_FIELD="$PER_FIELD" SIM_DEVICES_FILE="$CSV" SIM_DURATION_SECS=0 \
-  "$BIN/farm-loadsim" >/dev/null
+SIM_FIELDS="$FIELDS" SIM_DEVICES_PER_FIELD="$PER_FIELD" SIM_VALVES="$VALVES" SIM_DEVICES_FILE="$CSV" \
+  SIM_DURATION_SECS=0 "$BIN/farm-loadsim" >/dev/null
 SIM_DEVICES_FILE="$CSV" scripts/seed.sh >/dev/null
 
 pids=()
@@ -51,9 +63,14 @@ METRICS_ADDR="$ENGINE_METRICS" RUST_LOG=warn "$BIN/farm-engine" >"$OUT/engine.lo
 pids+=($!)
 METRICS_ADDR="$INGEST_METRICS" RUST_LOG=info "$BIN/farm-ingest" >"$OUT/ingest.log" 2>&1 &
 pids+=($!)
+if [[ "$VALVES" == 1 ]]; then
+  "$BIN/valve-sim" >"$OUT/valve-sim.log" 2>&1 &
+  pids+=($!)
+fi
 
 for _ in $(seq 60); do
-  grep -q '"ingest ready"' "$OUT/ingest.log" && curl -sf "http://$ENGINE_METRICS/metrics" >/dev/null && break
+  grep -q '"subscribed"' "$OUT/ingest.log" && curl -sf "http://$ENGINE_METRICS/metrics" >/dev/null &&
+    { [[ "$VALVES" != 1 ]] || grep -q 'valve-sim ready' "$OUT/valve-sim.log"; } && break
   for p in "${pids[@]}"; do kill -0 "$p" 2>/dev/null || { echo "✗ a service exited:"; tail -20 "$OUT"/*.log; exit 1; }; done
   sleep 0.5
 done
@@ -68,8 +85,10 @@ acked=$(grep -oE 'acked=[0-9]+' <<<"$summary" | cut -d= -f2 || true)
 [[ -n "$published" && -n "$acked" ]] || { echo "✗ farm-loadsim did not finish"; tail -20 "$OUT/loadsim.log"; exit 1; }
 
 # Value of a metric in Prometheus text format, 0 when absent (counters appear on first use).
-metric() { # file name [label-filter]
-  awk -v n="$2" -v f="${3:-}" '$1 ~ "^"n"({|$)" && index($1, f) { v=$2 } END { print v+0 }' "$1"
+metric() { # file name [label-filters, separated by ;]
+  awk -v n="$2" -v f="${3:-}" '
+    $1 ~ "^"n"({|$)" { ok = 1; k = split(f, fs, ";"); for (i = 1; i <= k; i++) if (!index($1, fs[i])) ok = 0; if (ok) v = $2 }
+    END { print v+0 }' "$1"
 }
 scrape() {
   curl -sf "http://$INGEST_METRICS/metrics" >"$OUT/ingest.prom"
@@ -84,6 +103,16 @@ for _ in $(seq 30); do
   last=$stored; sleep 1; scrape
 done
 
+# Wait until every valve command has an answer (valve-sim answers in ~100 ms).
+if [[ "$VALVES" == 1 ]]; then
+  for _ in $(seq 20); do
+    sent=$(metric "$OUT/engine.prom" valve_commands_sent_total)
+    answered=$(awk '$1 ~ /^valve_acks_total[{]/ { s += $2 } END { print s+0 }' "$OUT/engine.prom")
+    [[ "$answered" -ge "$sent" ]] && break
+    sleep 1; scrape
+  done
+fi
+
 stored=$(metric "$OUT/ingest.prom" readings_accepted_total)
 rejected=$(metric "$OUT/ingest.prom" readings_rejected_total)
 loops=$(metric "$OUT/engine.prom" loops_owned)
@@ -93,7 +122,27 @@ loop_p99=$(metric "$OUT/engine.prom" loop_iteration_seconds 'quantile="0.99"')
 loop_p50=$(metric "$OUT/engine.prom" loop_iteration_seconds 'quantile="0.5"')
 r2d_p99=$(metric "$OUT/engine.prom" reading_to_decision_seconds 'quantile="0.99"')
 r2d_count=$(metric "$OUT/engine.prom" reading_to_decision_seconds_count)
+commands=$(metric "$OUT/engine.prom" valve_commands_sent_total)
+watered=$(metric "$OUT/engine.prom" valve_acks_total 'status="done"')
+no_ack=$(metric "$OUT/engine.prom" valve_no_ack_total)
+# DB p99 in ms: reads are the engine's; writes are the slower of ingest and engine.
+ms() { awk -v s="$1" 'BEGIN { printf "%.2f", s * 1000 }'; }
+db_read_p99=$(ms "$(metric "$OUT/engine.prom" db_query_seconds 'op="read";quantile="0.99"')")
+db_write_p99=$(ms "$(awk -v a="$(metric "$OUT/ingest.prom" db_query_seconds 'op="write";quantile="0.99"')" \
+  -v b="$(metric "$OUT/engine.prom" db_query_seconds 'op="write";quantile="0.99"')" 'BEGIN { print (a > b ? a : b) }')")
 rate=$(awk -v s="$stored" -v d="$DURATION" 'BEGIN { printf "%.0f", s / d }')
+
+# For scripts/loadtest-sweep.sh.
+cat >"$OUT/results.env" <<RESULTS
+fields=$FIELDS
+loops=$loops
+readings_per_sec=$rate
+loop_p99=$loop_p99
+r2d_p99=$r2d_p99
+db_read_p99_ms=$db_read_p99
+db_write_p99_ms=$db_write_p99
+commands=$commands
+RESULTS
 
 failures=()
 check() { # ok? description
@@ -107,6 +156,8 @@ pass() { awk "BEGIN { exit !($1) }" && echo 1 || echo 0; }
   echo "Published $published readings ($acked acknowledged by the broker); ingest stored $stored (~$rate/s)."
   echo "Engine: $iterations loop iterations, p50 ${loop_p50}s, p99 ${loop_p99}s;"
   echo "reading → decision p99 ${r2d_p99}s over $r2d_count iterations."
+  echo "DB p99: read ${db_read_p99} ms, write ${db_write_p99} ms."
+  if [[ "$VALVES" == 1 ]]; then echo "Valves: $commands commands sent, $watered watered, $no_ack unanswered."; fi
   echo
   echo "| | Gate |"
   echo "|---|---|"
@@ -117,6 +168,15 @@ pass() { awk "BEGIN { exit !($1) }" && echo 1 || echo 0; }
   check "$(pass "$loop_errors == 0")" "no loop errors ($loop_errors)"
   check "$(pass "$loop_p99 <= $MAX_LOOP_P99")" "loop p99 ≤ ${MAX_LOOP_P99}s (${loop_p99}s)"
   check "$(pass "$r2d_count > 0 && $r2d_p99 <= $MAX_R2D_P99")" "reading → decision p99 ≤ ${MAX_R2D_P99}s (${r2d_p99}s)"
+  if [[ "$VALVES" == 1 ]]; then
+    check "$(pass "$commands > 0 && $watered == $commands && $no_ack == 0")" "every valve command watered ($watered / $commands)"
+  fi
+  if [[ -n "$MAX_DB_READ_P99_MS" ]]; then
+    check "$(pass "$db_read_p99 <= $MAX_DB_READ_P99_MS")" "DB read p99 ≤ ${MAX_DB_READ_P99_MS} ms (${db_read_p99} ms)"
+  fi
+  if [[ -n "$MAX_DB_WRITE_P99_MS" ]]; then
+    check "$(pass "$db_write_p99 <= $MAX_DB_WRITE_P99_MS")" "DB write p99 ≤ ${MAX_DB_WRITE_P99_MS} ms (${db_write_p99} ms)"
+  fi
 } >"$OUT/summary.md" # not a pipe: check() must run in this shell to record failures
 cat "$OUT/summary.md"
 [[ -n "${GITHUB_STEP_SUMMARY:-}" ]] && cat "$OUT/summary.md" >>"$GITHUB_STEP_SUMMARY"
