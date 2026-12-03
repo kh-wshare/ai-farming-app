@@ -150,11 +150,16 @@ mod tests {
     }
 
     async fn app() -> (Router, AppState, Session) {
+        app_with(None).await
+    }
+
+    async fn app_with(test_login: Option<farm_common::TestLogin>) -> (Router, AppState, Session) {
         let cfg = config();
         let store = Store::connect(&cfg).await.expect("connect");
         let auth_cfg = AuthConfig {
             jwt_secret: Some(Secret::new("integration-test-key-integration-test-key")),
             otp_delivery: OtpDelivery::Log,
+            test_login,
         };
         let auth = Auth::new(&auth_cfg, &store, cfg.db_timeout)
             .await
@@ -349,6 +354,62 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         let (status, _) = call(&app, "GET", "/health", None, None).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ScyllaDB with the schema applied: run `make it`"]
+    async fn the_test_phone_always_gets_the_fixed_code() {
+        let (test_phone, other) = (random_phone(), random_phone());
+        let (app, _state, _raw) = app_with(Some(farm_common::TestLogin {
+            phone: test_phone.clone(),
+            code: "111222".into(),
+        }))
+        .await;
+        for phone in [&test_phone, &other] {
+            let (status, body) = call(
+                &app,
+                "POST",
+                "/v1/auth/otp",
+                None,
+                Some(json!({ "phone": phone })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        let verify = |phone: &str, code: &str| json!({ "phone": phone, "code": code });
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/v1/auth/verify",
+            None,
+            Some(verify(&other, "111222")),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "other phones get a random code"
+        );
+        assert_eq!(body["error"]["code"], "invalid_code");
+        let (status, session) = call(
+            &app,
+            "POST",
+            "/v1/auth/verify",
+            None,
+            Some(verify(&test_phone, "111222")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{session}");
+        assert_eq!(session["user"]["phone"], test_phone);
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/v1/auth/verify",
+            None,
+            Some(verify(&test_phone, "111222")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "still single use");
     }
 
     #[tokio::test]

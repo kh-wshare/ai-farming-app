@@ -35,6 +35,8 @@ pub struct Auth {
     pub codes: otp::CodeHasher,
     pub store: store::AuthStore,
     pub delivery: OtpDelivery,
+    /// Local only: `(phone in E.164, code)` that always gets this code (`OTP_TEST_PHONE`).
+    pub test_login: Option<(String, String)>,
 }
 
 impl Auth {
@@ -49,11 +51,24 @@ impl Auth {
                 key
             }
         };
+        let test_login = match &cfg.test_login {
+            Some(t) => {
+                let Some(phone) = otp::normalize_phone(&t.phone) else {
+                    anyhow::bail!(
+                        "OTP_TEST_PHONE must be in international format, e.g. +85512345678"
+                    );
+                };
+                tracing::warn!(%phone, "OTP_TEST_PHONE: this phone always gets OTP_TEST_CODE (local only)");
+                Some((phone, t.code.clone()))
+            }
+            None => None,
+        };
         Ok(Self {
             tokens: token::TokenKeys::new(&secret),
             codes: otp::CodeHasher::new(&secret),
             store: store::AuthStore::prepare(db.session().clone(), timeout).await?,
             delivery: cfg.otp_delivery,
+            test_login,
         })
     }
 

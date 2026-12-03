@@ -44,6 +44,7 @@ Locally: `cp .env.example .env`. The `make` targets load `.env` automatically.
 | `HTTP_ADDR` | api | `0.0.0.0:8080` | Same |
 | `JWT_SECRET_FILE` 🔒 | api | none: a random key per start | Required. At least 32 bytes (`openssl rand -base64 48`). Signs access tokens and keys sign-in code hashes; rotating it signs everyone out at their next request |
 | `OTP_DELIVERY` | api | `log` | `log` in staging (codes in the API log), `disabled` in production until the SMS gateway lands (`log` is refused there) |
+| `OTP_TEST_PHONE`, `OTP_TEST_CODE` | api | none | Local only: that phone (E.164) always gets that 6-digit code. Refused unless `APP_ENV=local`. `make seed` links the phone to the demo farmer |
 | `METRICS_ADDR` | all | `0.0.0.0:9100` | Same |
 | `WEATHER_API_KEY_FILE` 🔒 | weather | none: Open-Meteo's free API | Required in production (the free API is non-commercial only). Switches the default URL to the paid API |
 | `WEATHER_API_URL` | weather | free or paid Open-Meteo URL, by key | Same |
