@@ -304,6 +304,63 @@ impl AuthConfig {
     }
 }
 
+/// Open-Meteo's free API (non-commercial use only) and its paid API (needs a key).
+pub const OPEN_METEO_FREE_URL: &str = "https://api.open-meteo.com/v1/forecast";
+pub const OPEN_METEO_PAID_URL: &str = "https://customer-api.open-meteo.com/v1/forecast";
+
+/// The weather puller's settings (FR-05). Kept apart from [`Config`] because only it needs them.
+#[derive(Debug, Clone)]
+pub struct WeatherConfig {
+    /// `WEATHER_API_URL`: the Open-Meteo forecast endpoint. Defaults to the paid API when a key
+    /// is set, else the free one.
+    pub api_url: String,
+    /// `WEATHER_API_KEY[_FILE]`: Open-Meteo API key. Required in production: the free API's terms
+    /// allow non-commercial use only.
+    pub api_key: Option<Secret>,
+    /// `WEATHER_INTERVAL_SECS`: time between pulls, at least 60 s. Default 3600 (hourly).
+    pub interval: Duration,
+}
+
+impl WeatherConfig {
+    pub fn from_env() -> Result<Self> {
+        Self::from_lookup(env_lookup)
+    }
+
+    /// Same as [`WeatherConfig::from_env`], reading variables through `lookup`.
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let mut r = Reader::new(&lookup);
+        let api_key = r.secret("WEATHER_API_KEY");
+        if api_key.is_none() && r.env == AppEnv::Production {
+            r.fail(
+                "WEATHER_API_KEY is required when APP_ENV=production (Open-Meteo's free API is \
+                 non-commercial only): set WEATHER_API_KEY_FILE"
+                    .into(),
+            );
+        }
+        let default_url = if api_key.is_some() {
+            OPEN_METEO_PAID_URL
+        } else {
+            OPEN_METEO_FREE_URL
+        };
+        let api_url = r
+            .get("WEATHER_API_URL")
+            .unwrap_or_else(|| default_url.to_owned());
+        if !(api_url.starts_with("https://") || api_url.starts_with("http://")) {
+            r.fail(format!("WEATHER_API_URL={api_url:?} is not an http(s) URL"));
+        }
+        let secs: u64 = r.parse("WEATHER_INTERVAL_SECS", 3600);
+        if secs < 60 {
+            r.fail("WEATHER_INTERVAL_SECS must be at least 60".into());
+        }
+        r.finish()?;
+        Ok(Self {
+            api_url,
+            api_key,
+            interval: Duration::from_secs(secs),
+        })
+    }
+}
+
 /// How farm-migrate creates the keyspace. Kept apart from [`Config`] because only the
 /// migration runner needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -801,6 +858,40 @@ mod tests {
             AuthConfig::from_lookup(lookup(&[("OTP_DELIVERY", "sms")])).expect_err("unknown")
         );
         assert!(msg.contains("OTP_DELIVERY"), "{msg}");
+    }
+
+    #[test]
+    fn weather_uses_the_free_api_without_a_key_except_in_production() {
+        let cfg = WeatherConfig::from_lookup(lookup(&[])).expect("local defaults");
+        assert_eq!(cfg.api_url, OPEN_METEO_FREE_URL);
+        assert!(cfg.api_key.is_none());
+        assert_eq!(cfg.interval, Duration::from_secs(3600));
+
+        let key = TempFile::new("om-s3cret\n");
+        let cfg = WeatherConfig::from_lookup(lookup(&[
+            ("APP_ENV", "production"),
+            ("WEATHER_API_KEY_FILE", key.path()),
+        ]))
+        .expect("production with a key");
+        assert_eq!(cfg.api_url, OPEN_METEO_PAID_URL);
+        assert_eq!(cfg.api_key.expect("key").expose(), "om-s3cret");
+
+        let msg = format!(
+            "{:#}",
+            WeatherConfig::from_lookup(lookup(&[
+                ("APP_ENV", "production"),
+                ("WEATHER_API_URL", "ftp://x"),
+                ("WEATHER_INTERVAL_SECS", "5"),
+            ]))
+            .expect_err("invalid")
+        );
+        for expected in [
+            "WEATHER_API_KEY is required",
+            "WEATHER_API_URL",
+            "WEATHER_INTERVAL_SECS",
+        ] {
+            assert!(msg.contains(expected), "{expected} missing from: {msg}");
+        }
     }
 
     #[test]

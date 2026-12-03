@@ -1,0 +1,69 @@
+//! Weather grid cells (about 0.1°, tech spec §4.1): every field in a cell shares one forecast.
+//!
+//! A cell id is `"<floor(lat×10)>:<floor(lon×10)>"`, e.g. `"115:1049"` for 11.56° N, 104.92° E.
+
+/// Shards of `weather_cells`, so the list of cells is never one unbounded partition.
+pub const CELL_SHARDS: i32 = 16;
+
+/// The cell holding `(lat, lon)`.
+pub fn cell_for(lat: f64, lon: f64) -> String {
+    format!(
+        "{}:{}",
+        (lat * 10.0).floor() as i32,
+        (lon * 10.0).floor() as i32
+    )
+}
+
+/// `(lat, lon)` of the cell's middle, where its forecast is taken. `None` for an id that is not
+/// a cell (test and simulator data use names like `cell-demo`).
+pub fn cell_center(cell: &str) -> Option<(f64, f64)> {
+    let (lat, lon) = cell.split_once(':')?;
+    let (lat, lon): (i32, i32) = (lat.parse().ok()?, lon.parse().ok()?);
+    let ok = (-900..900).contains(&lat) && (-1800..1800).contains(&lon);
+    ok.then(|| ((f64::from(lat) + 0.5) / 10.0, (f64::from(lon) + 0.5) / 10.0))
+}
+
+/// The `weather_cells` shard a cell is listed in (FNV-1a: stable across processes).
+pub fn cell_shard(cell: &str) -> i32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for b in cell.bytes() {
+        hash ^= u32::from(b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    (hash % CELL_SHARDS as u32) as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cells_round_down_on_both_hemispheres() {
+        assert_eq!(cell_for(11.56, 104.92), "115:1049");
+        assert_eq!(cell_for(-0.05, -0.05), "-1:-1");
+    }
+
+    #[test]
+    fn centers_are_inside_their_cell() {
+        for (lat, lon) in [
+            (11.56, 104.92),
+            (-33.87, 151.21),
+            (-0.05, -0.05),
+            (89.99, -179.99),
+        ] {
+            let cell = cell_for(lat, lon);
+            let (clat, clon) = cell_center(&cell).expect("center");
+            assert_eq!(cell_for(clat, clon), cell, "{lat},{lon}");
+        }
+        assert_eq!(cell_center("cell-demo"), None);
+        assert_eq!(cell_center("900:0"), None);
+        assert_eq!(cell_center("1:2:3"), None);
+    }
+
+    #[test]
+    fn shards_are_stable_and_in_range() {
+        let s = cell_shard("115:1049");
+        assert_eq!(s, 6, "scripts/seed.cql lists the demo cell in shard 6");
+        assert!((0..CELL_SHARDS).contains(&s));
+    }
+}

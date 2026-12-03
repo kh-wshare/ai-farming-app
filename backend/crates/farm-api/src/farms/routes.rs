@@ -144,7 +144,7 @@ pub async fn create_field(
         None => DEFAULT_STAGE.to_owned(),
     };
     let (lat, lon) = geo::centroid(&details.boundary);
-    let grid_cell = geo::grid_cell(lat, lon);
+    let grid_cell = farm_common::grid::cell_for(lat, lon);
     app.farms
         .create_field(
             &details,

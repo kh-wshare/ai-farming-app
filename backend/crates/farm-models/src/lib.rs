@@ -126,6 +126,7 @@ mod tests {
                 hour: Utc::now() + Duration::hours(h as i64),
                 rain_mm: rain_per_hour,
                 temp_c: 31.0,
+                humidity: 70.0,
                 wind_kmh: 9.0,
             })
             .collect()

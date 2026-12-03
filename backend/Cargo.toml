@@ -42,6 +42,8 @@ tower-http = { version = "0.6", features = ["trace", "cors", "compression-gzip"]
 # rustls-pemfile. When adding TLS, re-check `cargo audit` and pick use-rustls or use-native-tls.
 rumqttc = { version = "0.25", default-features = false }
 async-nats = "0.53"
+# Weather API client. rustls with ring (already in the tree for jsonwebtoken); no OpenSSL.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 rand = "0.9"
 sha2 = "0.10"
 hmac = "0.12"

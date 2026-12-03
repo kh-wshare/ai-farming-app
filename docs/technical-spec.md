@@ -306,6 +306,7 @@ CREATE TABLE farm.fields_by_farm (farm_id uuid, field_id uuid, name text, crop t
 CREATE TABLE farm.devices (device_id uuid PRIMARY KEY, field_id uuid, kind text, key_hash text, created_at timestamp);
 CREATE TABLE farm.device_status (device_id uuid PRIMARY KEY, last_seen timestamp, battery float, firmware text);
 CREATE TABLE farm.fields_by_cell (grid_cell text, field_id uuid, PRIMARY KEY (grid_cell, field_id));   -- weather fan-out (UC-4)
+CREATE TABLE farm.weather_cells (shard int, grid_cell text, PRIMARY KEY (shard, grid_cell));          -- cells the weather puller pulls; 16 shards
 CREATE TABLE farm.advised_farms (agronomist_id uuid, farm_id uuid, PRIMARY KEY (agronomist_id, farm_id));
 ```
 
@@ -333,6 +334,7 @@ CREATE TABLE farm.advised_farms (agronomist_id uuid, farm_id uuid, PRIMARY KEY (
 | Q11 | API | `SELECT * FROM feed_by_farmer WHERE farmer_id=? LIMIT 20` (paged) | farmer_id | LOCAL_ONE | < 5 ms |
 | Q12 | API | `UPDATE decision_log SET feedback=? WHERE field_id=? AND month=? AND decision_id=?` | field_id, month | LOCAL_QUORUM | < 3 ms |
 | Q13 | Weather fan-out | `SELECT field_id FROM fields_by_cell WHERE grid_cell=?` | grid_cell | LOCAL_ONE | < 5 ms |
+| Q14 | Weather puller | `SELECT grid_cell FROM weather_cells WHERE shard=?` (16 shards, hourly) | shard | LOCAL_ONE | < 5 ms |
 
 Driver settings: token-aware + shard-aware load balancing, prepared statements cached at startup, speculative execution for idempotent reads only (after 10 ms), per-request timeout 200 ms, connection pool per shard.
 
@@ -568,4 +570,5 @@ Dashboards: Scylla Monitoring Stack (per-shard latency, compactions, hot partiti
 - [x] Mobile framework: **React Native (Expo) + HeroUI Native** (decided 2026-12-02)
 - [ ] Image model hosting: CPU-only vs a small GPU pool
 - [ ] LLM provider and data-residency requirements
+- [x] Weather provider: **Open-Meteo** (decided 2026-12-03). Free API for development; the paid API with a key in production, since the free terms are non-commercial only
 - [ ] Reading interval per sensor type (60 s assumed; 5 min would cut sensor storage and write load by 5×)

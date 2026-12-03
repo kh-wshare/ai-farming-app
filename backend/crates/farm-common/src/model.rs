@@ -69,6 +69,8 @@ pub struct ForecastHour {
     pub hour: DateTime<Utc>,
     pub rain_mm: f32,
     pub temp_c: f32,
+    /// Relative humidity, percent.
+    pub humidity: f32,
     pub wind_kmh: f32,
 }
 

@@ -20,7 +20,7 @@ How the services are configured in each environment, and how staging and product
   | `local` (default) | Default to the docker-compose services on `127.0.0.1` | Optional (local containers run without auth) |
   | `staging`, `production` | Must be set; no defaults | Required for ScyllaDB and for each broker the service uses |
 
-- A service is only asked for the brokers it uses. `farm-api` needs only ScyllaDB, plus its own `JWT_SECRET`. `farm-engine` needs ScyllaDB and NATS. `farm-ingest` needs ScyllaDB, MQTT and NATS.
+- A service is only asked for the brokers it uses. `farm-api` needs only ScyllaDB, plus its own `JWT_SECRET`. `farm-engine` needs ScyllaDB and NATS. `farm-ingest` needs ScyllaDB, MQTT and NATS; its `weather` binary needs ScyllaDB and NATS.
 - Secrets are held in a `Secret` type whose debug output is `[redacted]`. Logging a `Config` or an error never prints one.
 
 Locally: `cp .env.example .env`. The `make` targets load `.env` automatically.
@@ -45,6 +45,9 @@ Locally: `cp .env.example .env`. The `make` targets load `.env` automatically.
 | `JWT_SECRET_FILE` 🔒 | api | none: a random key per start | Required. At least 32 bytes (`openssl rand -base64 48`). Signs access tokens and keys sign-in code hashes; rotating it signs everyone out at their next request |
 | `OTP_DELIVERY` | api | `log` | `log` in staging (codes in the API log), `disabled` in production until the SMS gateway lands (`log` is refused there) |
 | `METRICS_ADDR` | all | `0.0.0.0:9100` | Same |
+| `WEATHER_API_KEY_FILE` 🔒 | weather | none: Open-Meteo's free API | Required in production (the free API is non-commercial only). Switches the default URL to the paid API |
+| `WEATHER_API_URL` | weather | free or paid Open-Meteo URL, by key | Same |
+| `WEATHER_INTERVAL_SECS` | weather | `3600` | `3600`; at least 60 |
 | `WORKER_ID` | engine | `engine-0` | Required. Use the pod name |
 | `WORKERS` | engine | `WORKER_ID` | Required. Must include `WORKER_ID` |
 | `RUST_LOG` | all | `info` | `info` |
@@ -120,5 +123,5 @@ volumes:
 ## Not covered yet
 
 - TLS from the services to ScyllaDB, the MQTT broker and NATS (NFR-10). This is needed before production, and its CA and client certificates will be delivered the same way.
-- Secrets for features not built yet: the JWT signing key (FR-01), SMS/push provider keys (farm-notify) and the weather API key. Each is added through the steps above when its feature lands.
+- Secrets for features not built yet: the JWT signing key (FR-01), SMS/push provider keys (farm-notify). Each is added through the steps above when its feature lands.
 - Secret scanning in CI (for example gitleaks) to catch a secret committed by mistake.
