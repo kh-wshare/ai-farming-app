@@ -13,7 +13,7 @@ use scylla::{
     client::{session::Session, session_builder::SessionBuilder},
     response::query_result::QueryResult,
     statement::{Consistency, SerialConsistency, prepared::PreparedStatement},
-    value::{CqlTimeuuid, CqlValue, Row},
+    value::{Counter, CqlTimeuuid, CqlValue, Row},
 };
 use uuid::Uuid;
 
@@ -44,6 +44,11 @@ struct Statements {
     insert_forecast: PreparedStatement,
     list_cells: PreparedStatement,
     fields_in_cell: PreparedStatement,
+    get_field_devices: PreparedStatement,
+    get_field_area: PreparedStatement,
+    get_readings_since: PreparedStatement,
+    get_water_today: PreparedStatement,
+    update_field_observed: PreparedStatement,
 }
 
 /// One item in a farmer's recommendations feed.
@@ -127,6 +132,16 @@ impl Store {
                 "SELECT grid_cell FROM weather_cells WHERE shard = ?").await?,
             fields_in_cell: prepare(&session, t, Consistency::LocalOne, true,
                 "SELECT field_id FROM fields_by_cell WHERE grid_cell = ?").await?,
+            get_field_devices: prepare(&session, t, Consistency::LocalOne, true,
+                "SELECT device_id, kind FROM devices_by_field WHERE field_id = ?").await?,
+            get_field_area: prepare(&session, t, Consistency::LocalOne, true,
+                "SELECT area_ha FROM fields_by_farm WHERE farm_id = ? AND field_id = ?").await?,
+            get_readings_since: prepare(&session, t, Consistency::LocalOne, true,
+                "SELECT ts, metric, value FROM sensor_readings WHERE device_id = ? AND day = ? AND ts > ?").await?,
+            get_water_today: prepare(&session, t, Consistency::LocalQuorum, true,
+                "SELECT water_litres FROM field_counters WHERE field_id = ? AND day = ?").await?,
+            update_field_observed: prepare(&session, t, Consistency::LocalQuorum, true,
+                "UPDATE field_state SET soil_moisture = ?, last_reading_at = ? WHERE field_id = ?").await?,
         };
 
         tracing::info!(nodes = ?cfg.scylla_nodes, keyspace = %cfg.scylla_keyspace, "connected to ScyllaDB");
@@ -369,6 +384,82 @@ impl Store {
             .rows::<(Uuid,)>()?
             .map(|r| r.map(|(f,)| f))
             .collect::<Result<_, _>>()?)
+    }
+
+    /// Devices paired with a field, as `(device_id, kind)`.
+    pub async fn field_devices(&self, field_id: Uuid) -> Result<Vec<(Uuid, String)>> {
+        let rows = self
+            .session
+            .execute_unpaged(&self.q.get_field_devices, (field_id,))
+            .await?
+            .into_rows_result()?;
+        let mut out = Vec::new();
+        for r in rows.rows::<(Uuid, Option<String>)>()? {
+            let (device_id, kind) = r?;
+            out.push((device_id, kind.unwrap_or_default()));
+        }
+        Ok(out)
+    }
+
+    /// A field's area in hectares, from its details row.
+    pub async fn field_area(&self, farm_id: Uuid, field_id: Uuid) -> Result<Option<f32>> {
+        let rows = self
+            .session
+            .execute_unpaged(&self.q.get_field_area, (farm_id, field_id))
+            .await?
+            .into_rows_result()?;
+        Ok(rows.maybe_first_row::<(Option<f32>,)>()?.and_then(|(a,)| a))
+    }
+
+    /// Q4: a device's readings on `day` newer than `since`, newest first, as `(ts, metric, value)`.
+    pub async fn readings_since(
+        &self,
+        device_id: Uuid,
+        day: NaiveDate,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<(DateTime<Utc>, String, f32)>> {
+        let rows = self
+            .session
+            .execute_unpaged(&self.q.get_readings_since, (device_id, day, since))
+            .await?
+            .into_rows_result()?;
+        let mut out = Vec::new();
+        for r in rows.rows::<(DateTime<Utc>, String, Option<f32>)>()? {
+            let (ts, metric, value) = r?;
+            if let Some(v) = value {
+                out.push((ts, metric, v));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Litres of water already given to a field on `day` (the safety guard's daily cap).
+    pub async fn water_used(&self, field_id: Uuid, day: NaiveDate) -> Result<f32> {
+        let rows = self
+            .session
+            .execute_unpaged(&self.q.get_water_today, (field_id, day))
+            .await?
+            .into_rows_result()?;
+        Ok(rows
+            .maybe_first_row::<(Option<Counter>,)>()?
+            .and_then(|(c,)| c)
+            .map_or(0.0, |c| c.0 as f32))
+    }
+
+    /// Q6 for an evaluation: the newest reading the loop has seen.
+    pub async fn update_field_observed(
+        &self,
+        field_id: Uuid,
+        soil_moisture: f32,
+        last_reading_at: DateTime<Utc>,
+    ) -> Result<()> {
+        self.session
+            .execute_unpaged(
+                &self.q.update_field_observed,
+                (soil_moisture, last_reading_at, field_id),
+            )
+            .await?;
+        Ok(())
     }
 
     /// Q11: newest recommendations for a farmer.

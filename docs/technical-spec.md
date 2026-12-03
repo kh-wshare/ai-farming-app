@@ -146,6 +146,10 @@ async fn iterate(field_id: Uuid, reason: Wake, ctx: &Ctx) -> anyhow::Result<()> 
 }
 ```
 
+### 3.4.1 Working memory
+
+Each loop keeps its last 24 h of soil moisture in process memory, one point per 15 minutes (the newest reading in each). An iteration reads only what is newer than the last reading it saw (Q4 with `ts > since`), usually one row per device, instead of a day of readings. A new loop (start-up or hand-over) reads the full 24 h once. The field's soil devices and area (Q15) are re-read hourly. ScyllaDB stays the source of truth: the newest reading is written back to `field_state` (Q6), so the guard's stale-data rule and the app see what the loop saw.
+
 ### 3.5 What counts as a decision
 
 Each iteration is an **evaluation**. When an evaluation produces a new recommendation, an alert, a device command or a safety block, it is a **decision**: it is written to `decision_log` in full (NFR-12). Evaluations with no change are only counted (`field_counters.evaluations`). This keeps the decision log about 20× smaller (see §8.4).
@@ -335,6 +339,8 @@ CREATE TABLE farm.advised_farms (agronomist_id uuid, farm_id uuid, PRIMARY KEY (
 | Q12 | API | `UPDATE decision_log SET feedback=? WHERE field_id=? AND month=? AND decision_id=?` | field_id, month | LOCAL_QUORUM | < 3 ms |
 | Q13 | Weather fan-out | `SELECT field_id FROM fields_by_cell WHERE grid_cell=?` | grid_cell | LOCAL_ONE | < 5 ms |
 | Q14 | Weather puller | `SELECT grid_cell FROM weather_cells WHERE shard=?` (16 shards, hourly) | shard | LOCAL_ONE | < 5 ms |
+| Q15 | Loop (hourly) | `SELECT device_id, kind FROM devices_by_field WHERE field_id=?` and `SELECT area_ha FROM fields_by_farm WHERE farm_id=? AND field_id=?` | field_id / farm_id | LOCAL_ONE | < 5 ms |
+| Q16 | Loop | `SELECT water_litres FROM field_counters WHERE field_id=? AND day=?` (daily water cap) | field_id, day | LOCAL_QUORUM | < 5 ms |
 
 Driver settings: token-aware + shard-aware load balancing, prepared statements cached at startup, speculative execution for idempotent reads only (after 10 ms), per-request timeout 200 ms, connection pool per shard.
 

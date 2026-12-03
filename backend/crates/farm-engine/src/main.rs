@@ -1,17 +1,14 @@
 //! farm-engine: owns a share of all fields and runs one decision loop per owned field.
 
 mod field_loop;
+mod memory;
 mod safety;
 mod scheduler;
 
 use std::{collections::HashMap, sync::Arc};
 
 use anyhow::Result;
-use farm_common::{
-    Config, Store, Uses, WorkerConfig, messaging,
-    model::{WakeEvent, WakeReason},
-    telemetry,
-};
+use farm_common::{Config, Store, Uses, WorkerConfig, messaging, model::WakeEvent, telemetry};
 use farm_models::IrrigationBaseline;
 use futures::StreamExt;
 use tokio::sync::{Semaphore, mpsc};
@@ -45,7 +42,7 @@ async fn main() -> Result<()> {
     let mut sub = nats.subscribe("wake.>").await?;
     tracing::info!(%me, ?workers, "engine ready, listening on wake.>");
 
-    let mut loops: HashMap<Uuid, mpsc::Sender<WakeReason>> = HashMap::new();
+    let mut loops: HashMap<Uuid, mpsc::Sender<field_loop::Wake>> = HashMap::new();
     while let Some(msg) = sub.next().await {
         let Ok(ev) = serde_json::from_slice::<WakeEvent>(&msg.payload) else {
             metrics::counter!("wake_invalid_total").increment(1);
@@ -61,7 +58,10 @@ async fn main() -> Result<()> {
             metrics::gauge!("loops_owned").increment(1.0);
             tx
         });
-        let _ = tx.try_send(ev.reason);
+        let _ = tx.try_send(field_loop::Wake {
+            reason: ev.reason,
+            at: ev.ts,
+        });
     }
     Ok(())
 }
