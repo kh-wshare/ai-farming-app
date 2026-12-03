@@ -60,7 +60,7 @@ mosquitto_pub -h localhost -t "farm/22222222-2222-2222-2222-222222222222/device/
 
 The engine logs a decision, and `GET /v1/feed?farmer_id=11111111-1111-1111-1111-111111111111` returns it.
 
-Load test: `SIM_FIELDS=1000 make loadsim`, then `make seed` again to register the simulated devices. To restart the simulator on the same devices without seeding again, set `SIM_REUSE_DEVICES=1`. Metrics are in Grafana at http://localhost:3000.
+Load test: `SIM_FIELDS=1000 make loadsim`, then `make seed` again to register the simulated devices. To restart the simulator on the same devices without seeding again, set `SIM_REUSE_DEVICES=1`. With `SIM_VALVES=1` each field also gets a valve and automation turned on; run `cargo run -p farm-loadsim --bin valve-sim` to answer the engine's commands. Metrics are in Grafana at http://localhost:3000.
 
 ## Checks
 
@@ -71,14 +71,16 @@ CI (`.github/workflows/ci.yml`) runs these jobs in parallel on every PR and ever
 | Backend · fmt, clippy, unit tests | `cargo fmt --check`, clippy with warnings denied, `cargo test` | `make test` |
 | Backend · security audit | `cargo audit` | `cargo audit` in `backend/` |
 | Backend · integration tests | farm-migrate applies `schema/`; store, API and migration-runner tests against ScyllaDB | `make up schema it` |
-| Backend · load test | loadsim → ingest → engine for 60 s with pass/fail gates | `make up schema loadtest` |
+| Backend · load test | loadsim → ingest → engine → valve-sim for 60 s with pass/fail gates | `make up schema loadtest` |
 | Web, Mobile | lint, type check, build or bundle | `make test` |
 
 Integration tests are marked `#[ignore]`, so a plain `cargo test` needs no database. They use fresh random ids, so they can run against your dev database.
 
-The CI load test is small: 200 fields, 400 devices, 400 readings/s. It fails if any reading is lost or rejected, if a field has no loop, if a loop errors, or if loop p99 or reading → decision p99 (NFR-02) is over 2 s. Its report, logs and metrics are uploaded as the `loadtest-report` artifact. The release gate at 2× the production loop count runs on staging (tech spec §12).
+The CI load test is small: 200 fields, 400 devices, 400 readings/s. It fails if any reading is lost or rejected, if a field has no loop, if a loop errors, if loop p99 or reading → decision p99 (NFR-02) is over 2 s, or if a valve command goes unanswered. It reports DB p99 read and write latency; set `LOAD_MAX_DB_READ_P99_MS` / `LOAD_MAX_DB_WRITE_P99_MS` to gate on them (staging uses 5 and 3). Its report, logs and metrics are uploaded as the `loadtest-report` artifact. The release gate at 2× the production loop count runs on staging (tech spec §12).
 
 To try the launch load locally (10,000 loops, 3 devices each, a reading a minute; tech spec §8.1): `LOAD_FIELDS=10000 LOAD_DEVICES_PER_FIELD=3 LOAD_INTERVAL_SECS=60 LOAD_DURATION_SECS=180 make loadtest`.
+
+`make loadtest-sweep` (about 20 minutes) runs that traffic at 50, 1,000 and 10,000 loops and writes `backend/target/loadtest-sweep/summary.md` and `sweep.svg`, a chart of p99 loop lag and p99 DB latency against loop count (NFR-04, NFR-06). It fails if a run fails its gates or if a p99 rises 20% or more from 1,000 to 10,000 loops. Rises under 50 ms of loop lag or 0.5 ms of DB latency are treated as noise. Tune it with `LOAD_SWEEP`, `LOAD_RISE_FROM`, `LOAD_RISE_TO` and `LOAD_MAX_RISE`.
 
 ## Status
 
@@ -87,7 +89,7 @@ This is the Phase 1 scaffold. What works and what's next:
 | Area | Now | Next (Trello) |
 | --- | --- | --- |
 | Ingest | MQTT intake, validation, de-dup by key, readings stored, wake events; hourly Open-Meteo forecasts per grid cell (`make weather`) that wake loops when rain or temperature changes | HTTPS intake, gateway replay, per-device auth, a standby weather puller |
-| Engine | Rendezvous scheduler, per-field loops with coalescing and back-pressure; each loop recalls its 24 h of soil moisture (incremental reads), the forecast, field area and today's water use, and writes the newest reading back; baseline irrigation model, safety guard, decision log + counters + feed; opt-in valve commands with ack, retry and a farmer alert when the valve does not answer | Start loops for fields that get no wake, NATS KV heartbeats, valve-ack simulator in farm-loadsim |
+| Engine | Rendezvous scheduler, per-field loops with coalescing and back-pressure; each loop recalls its 24 h of soil moisture (incremental reads), the forecast, field area and today's water use, and writes the newest reading back; baseline irrigation model, safety guard, decision log + counters + feed; opt-in valve commands with ack, retry and a farmer alert when the valve does not answer | Start loops for fields that get no wake, NATS KV heartbeats |
 | API | `/health`; phone sign-in (SMS code, 15-min JWT, rotating refresh tokens, roles); farms, fields (boundary, area, weather cell) and device pairing; field state and farmer feed scoped to the signed-in user | SMS gateway for codes, unpairing devices, feedback, overrides, photos, assistant |
 | Web | HeroUI v3 dashboard shell with summary and review queue (sample data) | Live review queue, outbreaks, device health |
 | Mobile | Expo + HeroUI Native, 5 tabs. Sign in (phone + SMS code, language picker: English, Khmer draft) and Home (weather, today's advice, fields) built from the design; optional demo sign-in for running without farm-api | Token refresh in the app, weather and field-list API, remaining screens |
