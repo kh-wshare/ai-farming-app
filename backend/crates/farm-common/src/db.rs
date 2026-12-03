@@ -17,7 +17,10 @@ use scylla::{
 };
 use uuid::Uuid;
 
-use crate::{Config, model::FieldState};
+use crate::{
+    Config,
+    model::{FieldState, ForecastHour},
+};
 
 /// Shared handle to the session plus every prepared statement the services use.
 #[derive(Clone)]
@@ -37,6 +40,10 @@ struct Statements {
     incr_decisions: PreparedStatement,
     insert_feed: PreparedStatement,
     get_feed: PreparedStatement,
+    get_forecast: PreparedStatement,
+    insert_forecast: PreparedStatement,
+    list_cells: PreparedStatement,
+    fields_in_cell: PreparedStatement,
 }
 
 /// One item in a farmer's recommendations feed.
@@ -110,6 +117,16 @@ impl Store {
             get_feed: prepare(&session, t, Consistency::LocalOne, true,
                 "SELECT created_at, field_id, decision_id, title, reason, confidence, status \
                  FROM feed_by_farmer WHERE farmer_id = ? LIMIT ?").await?,
+            get_forecast: prepare(&session, t, Consistency::LocalOne, true,
+                "SELECT forecast_at, hour, rain_mm, temp_c, humidity, wind_kmh FROM weather_by_cell \
+                 WHERE grid_cell = ? LIMIT 48").await?,
+            insert_forecast: prepare(&session, t, Consistency::LocalQuorum, true,
+                "INSERT INTO weather_by_cell (grid_cell, forecast_at, hour, rain_mm, temp_c, humidity, \
+                 wind_kmh) VALUES (?, ?, ?, ?, ?, ?, ?)").await?,
+            list_cells: prepare(&session, t, Consistency::LocalOne, true,
+                "SELECT grid_cell FROM weather_cells WHERE shard = ?").await?,
+            fields_in_cell: prepare(&session, t, Consistency::LocalOne, true,
+                "SELECT field_id FROM fields_by_cell WHERE grid_cell = ?").await?,
         };
 
         tracing::info!(nodes = ?cfg.scylla_nodes, keyspace = %cfg.scylla_keyspace, "connected to ScyllaDB");
@@ -264,6 +281,94 @@ impl Store {
                 .await?;
         }
         Ok(decision_id)
+    }
+
+    /// Q5: the newest forecast for a cell, as `(forecast_at, hours oldest first)`.
+    pub async fn forecast(
+        &self,
+        grid_cell: &str,
+    ) -> Result<Option<(DateTime<Utc>, Vec<ForecastHour>)>> {
+        type Row = (
+            DateTime<Utc>,
+            DateTime<Utc>,
+            Option<f32>,
+            Option<f32>,
+            Option<f32>,
+            Option<f32>,
+        );
+        let rows = self
+            .session
+            .execute_unpaged(&self.q.get_forecast, (grid_cell,))
+            .await?
+            .into_rows_result()?;
+        let mut newest = None;
+        let mut hours = Vec::new();
+        for r in rows.rows::<Row>()? {
+            let (forecast_at, hour, rain_mm, temp_c, humidity, wind_kmh) = r?;
+            // Rows run newest forecast first; stop where an older forecast begins.
+            if *newest.get_or_insert(forecast_at) != forecast_at {
+                break;
+            }
+            hours.push(ForecastHour {
+                hour,
+                rain_mm: rain_mm.unwrap_or_default(),
+                temp_c: temp_c.unwrap_or_default(),
+                humidity: humidity.unwrap_or_default(),
+                wind_kmh: wind_kmh.unwrap_or_default(),
+            });
+        }
+        Ok(newest.map(|at| (at, hours)))
+    }
+
+    /// Stores one forecast for a cell (one row per hour). Idempotent on `(cell, forecast_at)`.
+    pub async fn write_forecast(
+        &self,
+        grid_cell: &str,
+        forecast_at: DateTime<Utc>,
+        hours: &[ForecastHour],
+    ) -> Result<()> {
+        let writes = hours.iter().map(|h| {
+            self.session.execute_unpaged(
+                &self.q.insert_forecast,
+                (
+                    grid_cell,
+                    forecast_at,
+                    h.hour,
+                    h.rain_mm,
+                    h.temp_c,
+                    h.humidity,
+                    h.wind_kmh,
+                ),
+            )
+        });
+        futures::future::try_join_all(writes).await?;
+        Ok(())
+    }
+
+    /// The grid cells listed in one `weather_cells` shard.
+    pub async fn weather_cells(&self, shard: i32) -> Result<Vec<String>> {
+        let rows = self
+            .session
+            .execute_unpaged(&self.q.list_cells, (shard,))
+            .await?
+            .into_rows_result()?;
+        Ok(rows
+            .rows::<(String,)>()?
+            .map(|r| r.map(|(c,)| c))
+            .collect::<Result<_, _>>()?)
+    }
+
+    /// Q13: every field in a grid cell (weather fan-out).
+    pub async fn fields_in_cell(&self, grid_cell: &str) -> Result<Vec<Uuid>> {
+        let rows = self
+            .session
+            .execute_unpaged(&self.q.fields_in_cell, (grid_cell,))
+            .await?
+            .into_rows_result()?;
+        Ok(rows
+            .rows::<(Uuid,)>()?
+            .map(|r| r.map(|(f,)| f))
+            .collect::<Result<_, _>>()?)
     }
 
     /// Q11: newest recommendations for a farmer.

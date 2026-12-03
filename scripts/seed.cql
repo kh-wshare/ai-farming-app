@@ -20,20 +20,23 @@ VALUES (22222222-2222-2222-2222-222222222222, 33333333-3333-3333-3333-3333333333
 INSERT INTO farm.field_state (field_id, farm_id, farmer_id, crop, stage, grid_cell, region_id, soil_moisture,
   automation_enabled, auto_threshold, max_litres_day, thresholds)
 VALUES (33333333-3333-3333-3333-333333333301, 22222222-2222-2222-2222-222222222222, 11111111-1111-1111-1111-111111111111,
-  'rice', 'tillering', 'cell-demo', 'region-a', 18.0, false, 0.85, 4000, {'moisture_low': 25.0, 'moisture_high': 35.0});
+  'rice', 'tillering', '115:1049', 'region-a', 18.0, false, 0.85, 4000, {'moisture_low': 25.0, 'moisture_high': 35.0});
 INSERT INTO farm.field_state (field_id, farm_id, farmer_id, crop, stage, grid_cell, region_id, soil_moisture,
   automation_enabled, auto_threshold, max_litres_day, thresholds)
 VALUES (33333333-3333-3333-3333-333333333302, 22222222-2222-2222-2222-222222222222, 11111111-1111-1111-1111-111111111111,
-  'rice', 'heading', 'cell-demo', 'region-a', 34.0, false, 0.85, 3000, {'moisture_low': 25.0, 'moisture_high': 35.0});
+  'rice', 'heading', '115:1049', 'region-a', 34.0, false, 0.85, 3000, {'moisture_low': 25.0, 'moisture_high': 35.0});
 INSERT INTO farm.field_state (field_id, farm_id, farmer_id, crop, stage, grid_cell, region_id, soil_moisture,
   automation_enabled, auto_threshold, max_litres_day, thresholds)
 VALUES (33333333-3333-3333-3333-333333333303, 22222222-2222-2222-2222-222222222222, 11111111-1111-1111-1111-111111111111,
-  'chili', 'flowering', 'cell-demo', 'region-a', 24.0, false, 0.85, 800, {'moisture_low': 22.0, 'moisture_high': 32.0});
+  'chili', 'flowering', '115:1049', 'region-a', 24.0, false, 0.85, 800, {'moisture_low': 22.0, 'moisture_high': 32.0});
 
 INSERT INTO farm.devices (device_id, field_id, kind, created_at)
 VALUES (44444444-4444-4444-4444-444444444401, 33333333-3333-3333-3333-333333333301, 'soil', toTimestamp(now()));
 INSERT INTO farm.devices_by_field (field_id, device_id, kind)
 VALUES (33333333-3333-3333-3333-333333333301, 44444444-4444-4444-4444-444444444401, 'soil');
-INSERT INTO farm.fields_by_cell (grid_cell, field_id) VALUES ('cell-demo', 33333333-3333-3333-3333-333333333301);
-INSERT INTO farm.fields_by_cell (grid_cell, field_id) VALUES ('cell-demo', 33333333-3333-3333-3333-333333333302);
-INSERT INTO farm.fields_by_cell (grid_cell, field_id) VALUES ('cell-demo', 33333333-3333-3333-3333-333333333303);
+INSERT INTO farm.fields_by_cell (grid_cell, field_id) VALUES ('115:1049', 33333333-3333-3333-3333-333333333301);
+INSERT INTO farm.fields_by_cell (grid_cell, field_id) VALUES ('115:1049', 33333333-3333-3333-3333-333333333302);
+INSERT INTO farm.fields_by_cell (grid_cell, field_id) VALUES ('115:1049', 33333333-3333-3333-3333-333333333303);
+-- Listed for the weather puller (`make weather`); 115:1049 is near Phnom Penh.
+-- Shard 6 = farm_common::grid::cell_shard("115:1049") (pinned by a unit test).
+INSERT INTO farm.weather_cells (shard, grid_cell) VALUES (6, '115:1049');

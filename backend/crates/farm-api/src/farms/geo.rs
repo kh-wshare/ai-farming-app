@@ -69,16 +69,6 @@ pub fn area_ha(ring: &[Point]) -> f64 {
     twice.abs() / 2.0 / 10_000.0
 }
 
-/// The weather grid cell (about 0.1°, tech spec §4.1) holding `(lat, lon)`: `"<lat×10>:<lon×10>"`
-/// rounded down, e.g. `"115:1049"` for 11.56° N, 104.92° E.
-pub fn grid_cell(lat: f64, lon: f64) -> String {
-    format!(
-        "{}:{}",
-        (lat * 10.0).floor() as i32,
-        (lon * 10.0).floor() as i32
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -131,10 +121,8 @@ mod tests {
     }
 
     #[test]
-    fn grid_cells_round_down_on_both_hemispheres() {
-        assert_eq!(grid_cell(11.56, 104.92), "115:1049");
-        assert_eq!(grid_cell(-0.05, -0.05), "-1:-1");
+    fn centroid_is_in_the_expected_weather_cell() {
         let (lat, lon) = centroid(&square());
-        assert_eq!(grid_cell(lat, lon), "115:1049");
+        assert_eq!(farm_common::grid::cell_for(lat, lon), "115:1049");
     }
 }

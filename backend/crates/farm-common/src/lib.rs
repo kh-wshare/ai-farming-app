@@ -2,6 +2,7 @@
 //!
 //! * [`config`]    – typed configuration loaded from environment variables
 //! * [`model`]     – domain types shared by ingest, engine and API
+//! * [`grid`]      – weather grid cells shared by the API and the weather puller
 //! * [`db`]        – ScyllaDB session + prepared statements (single-partition queries only)
 //! * [`messaging`] – authenticated NATS connection
 //! * [`schema`]    – versioned migrations from `schema/` and the startup check
@@ -9,12 +10,14 @@
 
 pub mod config;
 pub mod db;
+pub mod grid;
 pub mod messaging;
 pub mod model;
 pub mod schema;
 pub mod telemetry;
 
 pub use config::{
-    AppEnv, AuthConfig, Config, OtpDelivery, SchemaConfig, Secret, Uses, WorkerConfig,
+    AppEnv, AuthConfig, Config, OtpDelivery, SchemaConfig, Secret, Uses, WeatherConfig,
+    WorkerConfig,
 };
 pub use db::Store;

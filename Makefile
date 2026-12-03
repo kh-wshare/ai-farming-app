@@ -5,7 +5,7 @@ ifneq (,$(wildcard .env))
 include .env
 export
 endif
-.PHONY: help install up down schema schema-status seed ingest engine api loadsim web mobile test it loadtest lint
+.PHONY: help install up down schema schema-status seed ingest weather engine api loadsim web mobile test it loadtest lint
 
 help: ## List commands
 	@grep -hE '^[a-z-]+:.*##' $(firstword $(MAKEFILE_LIST)) | awk -F':.*## ' '{printf "  %-10s %s\n", $$1, $$2}'
@@ -28,6 +28,9 @@ seed: ## Load sample farm, fields and devices
 
 ingest: ## Run farm-ingest
 	cd backend && METRICS_ADDR=0.0.0.0:9101 cargo run -p farm-ingest
+
+weather: ## Run the weather puller (Open-Meteo, hourly)
+	cd backend && METRICS_ADDR=0.0.0.0:9104 cargo run -p farm-ingest --bin weather
 
 engine: ## Run farm-engine
 	cd backend && METRICS_ADDR=0.0.0.0:9102 cargo run -p farm-engine

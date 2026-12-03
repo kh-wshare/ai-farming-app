@@ -650,6 +650,16 @@ mod tests {
             .first_row()
             .expect("in its weather cell");
         assert_eq!(cell.0.to_string(), field_id);
+        let shard = farm_common::grid::cell_shard("115:1049");
+        let listed = state
+            .store
+            .weather_cells(shard)
+            .await
+            .expect("weather_cells");
+        assert!(
+            listed.iter().any(|c| c == "115:1049"),
+            "cell listed for the weather puller"
+        );
 
         let mut bad = new_field.clone();
         bad["boundary"] = json!([[104.9, 11.5], [104.9, 11.6]]);

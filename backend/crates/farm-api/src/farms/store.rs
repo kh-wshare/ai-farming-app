@@ -27,6 +27,7 @@ struct Statements {
     insert_field: PreparedStatement,
     insert_field_state: PreparedStatement,
     insert_field_cell: PreparedStatement,
+    insert_weather_cell: PreparedStatement,
     list_fields: PreparedStatement,
     get_field: PreparedStatement,
     update_field: PreparedStatement,
@@ -103,6 +104,8 @@ impl FarmStore {
                  VALUES (?, ?, ?, ?, ?, ?, false, ?, 0)").await?,
             insert_field_cell: prepare(s, t, qr, true,
                 "INSERT INTO fields_by_cell (grid_cell, field_id) VALUES (?, ?)").await?,
+            insert_weather_cell: prepare(s, t, qr, true,
+                "INSERT INTO weather_cells (shard, grid_cell) VALUES (?, ?)").await?,
             list_fields: prepare(s, t, qr, true,
                 &format!("SELECT {FIELD_COLUMNS} FROM fields_by_farm WHERE farm_id = ?")).await?,
             get_field: prepare(s, t, qr, true,
@@ -175,7 +178,8 @@ impl FarmStore {
             }))
     }
 
-    /// Writes the field's details, its loop state and its weather cell. Every write is
+    /// Writes the field's details, its loop state and its weather cell (and lists the cell for
+    /// the weather puller). Every write is
     /// idempotent, so a retried create rewrites the same rows.
     pub async fn create_field(&self, d: &FieldDetails, start: &FieldStart<'_>) -> Result<()> {
         let boundary = serde_json::to_string(&d.boundary)?;
@@ -208,10 +212,18 @@ impl FarmStore {
         let cell = self
             .session
             .execute_unpaged(&self.q.insert_field_cell, (start.grid_cell, d.field_id));
-        let (a, b, c) = tokio::join!(details, state, cell);
+        let listed = self.session.execute_unpaged(
+            &self.q.insert_weather_cell,
+            (
+                farm_common::grid::cell_shard(start.grid_cell),
+                start.grid_cell,
+            ),
+        );
+        let (a, b, c, e) = tokio::join!(details, state, cell, listed);
         a?;
         b?;
         c?;
+        e?;
         Ok(())
     }
 

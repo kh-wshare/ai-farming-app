@@ -171,6 +171,7 @@ mod tests {
                 hour: now + Duration::hours(h),
                 rain_mm: 2.0,
                 temp_c: 25.0,
+                humidity: 70.0,
                 wind_kmh: 5.0,
             })
             .collect();

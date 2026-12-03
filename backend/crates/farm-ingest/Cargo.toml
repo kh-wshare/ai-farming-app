@@ -1,6 +1,7 @@
 [package]
 name = "farm-ingest"
-description = "MQTT intake: validate, de-duplicate, write sensor_readings, publish wake events"
+description = "MQTT intake (farm-ingest) and the weather forecast puller (weather)"
+default-run = "farm-ingest"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -17,6 +18,13 @@ tracing.workspace = true
 metrics.workspace = true
 rumqttc.workspace = true
 async-nats.workspace = true
+serde.workspace = true
+futures.workspace = true
+reqwest.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+scylla.workspace = true
 
 [lints]
 workspace = true
