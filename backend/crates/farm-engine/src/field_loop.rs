@@ -1,7 +1,8 @@
-//! One long-lived async task per field (tech spec §3.4).
+//! One long-lived async task per field (tech spec §3.4, FR-06, FR-07).
 //!
 //! observe → recall → decide → guard → act → remember, then sleep until the next wake event
-//! or the 15-minute timer. Bursts of wake events are coalesced into one iteration.
+//! or the 15-minute timer. Bursts of wake events are coalesced into one iteration. The loop keeps
+//! its recent readings in [`Memory`], so each iteration reads only what is new.
 
 use std::{
     sync::Arc,
@@ -9,20 +10,24 @@ use std::{
 };
 
 use anyhow::Result;
-use chrono::Utc;
+use chrono::{DateTime, Timelike, Utc};
 use farm_common::{
     Store,
     db::DecisionRecord,
-    model::{Proposal, WakeReason},
+    model::{ForecastHour, Proposal, WakeReason},
 };
 use farm_models::{Decide, DecisionInput};
 use farm_notify::Notifier;
 use tokio::sync::{Semaphore, mpsc};
 use uuid::Uuid;
 
-use crate::safety::{Guard, Verdict};
+use crate::{
+    memory::Memory,
+    safety::{Guard, Verdict},
+};
 
 pub const TIMER: Duration = Duration::from_secs(15 * 60);
+const SOIL_MOISTURE: &str = "soil_moisture";
 
 pub struct Ctx {
     pub store: Store,
@@ -33,26 +38,51 @@ pub struct Ctx {
     pub db_permits: Semaphore,
 }
 
-pub async fn run(field_id: Uuid, mut wake: mpsc::Receiver<WakeReason>, ctx: Arc<Ctx>) {
+/// Why a loop wakes, and when the event was sent.
+#[derive(Debug, Clone, Copy)]
+pub struct Wake {
+    pub reason: WakeReason,
+    pub at: DateTime<Utc>,
+}
+
+pub async fn run(field_id: Uuid, mut wake: mpsc::Receiver<Wake>, ctx: Arc<Ctx>) {
     let mut timer = tokio::time::interval(TIMER);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut memory = Memory::default();
     tracing::debug!(%field_id, "loop started");
 
     loop {
-        let reason = tokio::select! {
+        let first = tokio::select! {
             msg = wake.recv() => match msg {
-                Some(r) => r,
+                Some(w) => w,
                 None => break, // channel closed: field handed to another worker
             },
-            _ = timer.tick() => WakeReason::Timer,
+            _ = timer.tick() => Wake { reason: WakeReason::Timer, at: Utc::now() },
         };
-        while wake.try_recv().is_ok() {} // coalesce
+        // Coalesce: one iteration answers every wake that queued meanwhile.
+        let mut batch = vec![first];
+        while let Ok(w) = wake.try_recv() {
+            batch.push(w);
+        }
+        let reason = coalesced_reason(&batch);
+        let data_since = batch
+            .iter()
+            .filter(|w| w.reason == WakeReason::Data)
+            .map(|w| w.at)
+            .min();
 
         let started = Instant::now();
-        match iterate(field_id, reason, &ctx).await {
-            Ok(()) => metrics::counter!("loop_iterations_total").increment(1),
+        match iterate(field_id, reason, &mut memory, &ctx).await {
+            Ok(()) => {
+                metrics::counter!("loop_iterations_total").increment(1);
+                // NFR-02: reading arrived (ingest's wake) → decision written.
+                if let Some(at) = data_since {
+                    let secs = (Utc::now() - at).num_milliseconds().max(0) as f64 / 1000.0;
+                    metrics::histogram!("reading_to_decision_seconds").record(secs);
+                }
+            }
             Err(e) => {
-                tracing::warn!(%field_id, error = %e, "loop iteration failed");
+                tracing::warn!(%field_id, error = %format!("{e:#}"), "loop iteration failed");
                 metrics::counter!("loop_errors_total").increment(1);
             }
         }
@@ -61,35 +91,123 @@ pub async fn run(field_id: Uuid, mut wake: mpsc::Receiver<WakeReason>, ctx: Arc<
     tracing::debug!(%field_id, "loop stopped");
 }
 
-async fn iterate(field_id: Uuid, reason: WakeReason, ctx: &Ctx) -> Result<()> {
+/// Feedback wins: it must always produce a decision. Otherwise the first reason.
+fn coalesced_reason(batch: &[Wake]) -> WakeReason {
+    if batch.iter().any(|w| w.reason == WakeReason::Feedback) {
+        WakeReason::Feedback
+    } else {
+        batch.first().map_or(WakeReason::Timer, |w| w.reason)
+    }
+}
+
+/// The forecast from the current hour on.
+fn upcoming(hours: Vec<ForecastHour>, now: DateTime<Utc>) -> Vec<ForecastHour> {
+    let hour = now
+        .with_minute(0)
+        .and_then(|t| t.with_second(0))
+        .and_then(|t| t.with_nanosecond(0))
+        .unwrap_or(now);
+    hours.into_iter().filter(|h| h.hour >= hour).collect()
+}
+
+async fn iterate(field_id: Uuid, reason: WakeReason, memory: &mut Memory, ctx: &Ctx) -> Result<()> {
     let _permit = ctx.db_permits.acquire().await?;
+    let store = &ctx.store;
     let now = Utc::now();
 
-    // Observe + recall.
-    let Some(state) = ctx.store.field_state(field_id).await? else {
+    // Observe.
+    let (state, water_used_today) = tokio::try_join!(
+        store.field_state(field_id),
+        store.water_used(field_id, now.date_naive()),
+    )?;
+    let Some(mut state) = state else {
         tracing::warn!(%field_id, "no field_state row; skipping");
         return Ok(());
     };
-    // TODO(Phase 2): read the last 24 h from sensor_readings (Q4) and the forecast from
-    // weather_by_cell (Q5) concurrently. Until then the latest moisture on the state row is used.
-    let moisture_recent: Vec<f32> = state.soil_moisture.into_iter().collect();
-    let forecast = Vec::new();
+    if memory.needs_layout(now) {
+        let area = async {
+            match state.farm_id {
+                Some(farm_id) => store.field_area(farm_id, field_id).await,
+                None => Ok(None),
+            }
+        };
+        let (devices, area) = tokio::try_join!(store.field_devices(field_id), area)?;
+        let soil = devices
+            .into_iter()
+            .filter(|(_, kind)| kind == "soil")
+            .map(|(id, _)| id)
+            .collect();
+        memory.set_layout(soil, area, now);
+    }
+
+    // Recall: new readings per device (Q4) and the cell's forecast (Q5), concurrently.
+    let reads = memory.devices().iter().flat_map(|&device| {
+        let since = memory.since(device, now);
+        Memory::days(since, now)
+            .into_iter()
+            .map(move |day| async move {
+                store
+                    .readings_since(device, day, since)
+                    .await
+                    .map(|rows| (device, rows))
+            })
+    });
+    let forecast = async {
+        if state.grid_cell.is_empty() {
+            return Ok(None);
+        }
+        store.forecast(&state.grid_cell).await
+    };
+    let (readings, forecast) = tokio::try_join!(futures::future::try_join_all(reads), forecast)?;
+    for (device, rows) in readings {
+        for (ts, metric, value) in rows {
+            memory.mark_seen(device, ts);
+            if metric == SOIL_MOISTURE {
+                memory.add(device, ts, value);
+            }
+        }
+    }
+    memory.trim(now);
+    let forecast = forecast.map_or_else(Vec::new, |(_, hours)| upcoming(hours, now));
+
+    // The newest reading becomes the field's observed state (Q6).
+    let observed = memory
+        .latest()
+        .filter(|(ts, _)| state.last_reading_at.is_none_or(|t| *ts > t));
+    if let Some((ts, value)) = observed {
+        state.soil_moisture = Some(value);
+        state.last_reading_at = Some(ts);
+    }
+    // Fields without sensors (manual or seeded moisture) fall back to the state row.
+    let mut moisture_recent = memory.moisture_newest_first();
+    if moisture_recent.is_empty() {
+        moisture_recent.extend(state.soil_moisture);
+    }
 
     // Decide.
     let proposal = ctx.model.decide(&DecisionInput {
         state: &state,
         moisture_recent: &moisture_recent,
         forecast: &forecast,
-        area_ha: 1.0,
+        area_ha: memory.area_ha,
     });
 
     // Guard.
-    let verdict = ctx.guard.check(&state, &forecast, &proposal, 0.0, now);
+    let verdict = ctx
+        .guard
+        .check(&state, &forecast, &proposal, water_used_today, now);
+
+    let write_observed = async {
+        match observed {
+            Some((ts, value)) => store.update_field_observed(field_id, value, ts).await,
+            None => Ok(()),
+        }
+    };
 
     // Only a change becomes a decision; everything else is just counted (tech spec §3.5).
     let changed = state.last_decision.as_deref() != Some(proposal.kind());
     if !changed && reason != WakeReason::Feedback {
-        ctx.store.count_evaluation(field_id, now).await?;
+        tokio::try_join!(store.count_evaluation(field_id, now), write_observed)?;
         return Ok(());
     }
 
@@ -107,11 +225,18 @@ async fn iterate(field_id: Uuid, reason: WakeReason, ctx: &Ctx) -> Result<()> {
         }
         Proposal::Wait { reason, .. } => ("No watering needed".to_owned(), reason.clone()),
     };
-    let decision_id = ctx.store.record_decision(&DecisionRecord {
+    let inputs = serde_json::json!({
+        "wake": format!("{reason:?}"),
+        "moisture_recent": moisture_recent.iter().take(8).collect::<Vec<_>>(),
+        "rain_12h_mm": forecast.iter().take(12).map(|h| h.rain_mm).sum::<f32>(),
+        "water_used_today": water_used_today,
+        "area_ha": memory.area_ha,
+    });
+    let record = DecisionRecord {
         field_id,
         farmer_id: state.farmer_id,
         kind: proposal.kind(),
-        inputs_json: serde_json::json!({ "moisture_recent": moisture_recent, "wake": format!("{reason:?}") }).to_string(),
+        inputs_json: inputs.to_string(),
         output_json: serde_json::to_string(&proposal)?,
         confidence: proposal.confidence(),
         model_version: ctx.model.version(),
@@ -119,11 +244,203 @@ async fn iterate(field_id: Uuid, reason: WakeReason, ctx: &Ctx) -> Result<()> {
         title: title.clone(),
         reason: reason_text.clone(),
         soil_moisture: state.soil_moisture,
-    }, now).await?;
+    };
+    let (decision_id, ()) = tokio::try_join!(store.record_decision(&record, now), write_observed)?;
 
     if let Some(farmer_id) = state.farmer_id {
         ctx.notifier.send(farmer_id, &title, &reason_text).await?;
     }
     tracing::info!(%field_id, %decision_id, kind = proposal.kind(), verdict = verdict.label(), "decision recorded");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Duration;
+
+    use super::*;
+
+    fn wake(reason: WakeReason) -> Wake {
+        Wake {
+            reason,
+            at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn feedback_wins_when_wakes_are_coalesced() {
+        let batch = [
+            wake(WakeReason::Data),
+            wake(WakeReason::Feedback),
+            wake(WakeReason::Data),
+        ];
+        assert_eq!(coalesced_reason(&batch), WakeReason::Feedback);
+        assert_eq!(
+            coalesced_reason(&[wake(WakeReason::Weather), wake(WakeReason::Data)]),
+            WakeReason::Weather
+        );
+    }
+
+    #[test]
+    fn past_forecast_hours_are_dropped() {
+        let now = Utc::now();
+        let hours = (-3..3)
+            .map(|i| ForecastHour {
+                hour: now + Duration::hours(i),
+                rain_mm: i as f32,
+                temp_c: 30.0,
+                humidity: 70.0,
+                wind_kmh: 5.0,
+            })
+            .collect();
+        let up = upcoming(hours, now);
+        assert_eq!(up.len(), 3, "the current hour and two after it");
+        assert!(up.iter().all(|h| h.rain_mm >= 0.0));
+    }
+
+    /// One loop against a live ScyllaDB with the schema applied; ignored by a plain `cargo test`.
+    /// Run it with `make it`.
+    #[tokio::test]
+    #[ignore = "needs ScyllaDB with the schema applied: run `make it`"]
+    async fn recalls_readings_and_forecast_and_writes_back() {
+        use std::collections::HashMap;
+
+        use farm_common::{Config, Uses, grid::cell_for};
+        use farm_models::IrrigationBaseline;
+
+        let cfg = Config::from_lookup(Uses::default(), |key| match key {
+            "DB_TIMEOUT_MS" => std::env::var(key).ok().or_else(|| Some("5000".into())),
+            _ => std::env::var(key).ok(),
+        })
+        .expect("config");
+        let store = Store::connect(&cfg).await.expect("connect");
+        let db = store.session().clone();
+        let (field_id, farm_id, farmer_id, device) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        );
+        let n = field_id.as_u128();
+        let cell = cell_for(
+            ((n % 1600) as f64 - 800.0) / 10.0 + 0.05,
+            (((n >> 16) % 3600) as f64 - 1800.0) / 10.0 + 0.05,
+        );
+        db.query_unpaged(
+            "INSERT INTO field_state (field_id, farm_id, farmer_id, crop, stage, grid_cell, \
+             automation_enabled, auto_threshold, max_litres_day, thresholds) \
+             VALUES (?, ?, ?, 'rice', 'tillering', ?, false, 0.85, 4000, {'moisture_low': 25.0})",
+            (field_id, farm_id, farmer_id, cell.as_str()),
+        )
+        .await
+        .expect("field_state");
+        db.query_unpaged(
+            "INSERT INTO fields_by_farm (farm_id, field_id, name, crop, area_ha) VALUES (?, ?, 'Test', 'rice', 2.0)",
+            (farm_id, field_id),
+        )
+        .await
+        .expect("fields_by_farm");
+        db.query_unpaged(
+            "INSERT INTO devices_by_field (field_id, device_id, kind) VALUES (?, ?, 'soil')",
+            (field_id, device),
+        )
+        .await
+        .expect("devices_by_field");
+        let now = Utc::now();
+        let reading = |mins: i64, v: f32| {
+            let store = &store;
+            async move {
+                store
+                    .insert_reading(
+                        device,
+                        now - chrono::Duration::minutes(mins),
+                        &HashMap::from([
+                            ("soil_moisture".to_owned(), v),
+                            ("soil_temp".to_owned(), 27.0),
+                        ]),
+                        Some(3.7),
+                    )
+                    .await
+                    .expect("reading");
+            }
+        };
+        // Far enough apart to land in different 15-minute buckets.
+        reading(50, 22.0).await;
+        reading(20, 18.0).await;
+        let start = now
+            .with_minute(0)
+            .and_then(|t| t.with_second(0))
+            .and_then(|t| t.with_nanosecond(0))
+            .expect("hour");
+        let dry: Vec<ForecastHour> = (0..48)
+            .map(|i| ForecastHour {
+                hour: start + chrono::Duration::hours(i),
+                rain_mm: 0.0,
+                temp_c: 31.0,
+                humidity: 60.0,
+                wind_kmh: 6.0,
+            })
+            .collect();
+        store
+            .write_forecast(&cell, now, &dry)
+            .await
+            .expect("forecast");
+
+        let ctx = Ctx {
+            store: store.clone(),
+            model: Box::new(IrrigationBaseline::default()),
+            guard: Guard::default(),
+            notifier: Arc::new(farm_notify::LogNotifier),
+            db_permits: Semaphore::new(4),
+        };
+        let mut memory = Memory::default();
+
+        // Dry soil, dry forecast, 2 ha: irrigate, sized by the real area.
+        iterate(field_id, WakeReason::Data, &mut memory, &ctx)
+            .await
+            .expect("iterate");
+        assert_eq!(memory.moisture_newest_first(), vec![18.0, 22.0]);
+        let state = store
+            .field_state(field_id)
+            .await
+            .expect("read")
+            .expect("state");
+        assert_eq!(state.last_decision.as_deref(), Some("irrigate"));
+        assert_eq!(state.soil_moisture, Some(18.0));
+        let seen = state.last_reading_at.expect("last_reading_at");
+        assert!(
+            (seen - (now - chrono::Duration::minutes(20)))
+                .num_milliseconds()
+                .abs()
+                < 2,
+            "{seen}"
+        );
+        let feed = store.feed(farmer_id, 5).await.expect("feed");
+        assert_eq!(feed.len(), 1);
+        assert_eq!(
+            feed[0].title, "Water now: 1100 L",
+            "7 points × 80 L × 2 ha, rounded to 50 L"
+        );
+
+        // Nothing new: an evaluation, not another decision.
+        iterate(field_id, WakeReason::Timer, &mut memory, &ctx)
+            .await
+            .expect("iterate");
+        assert_eq!(store.feed(farmer_id, 5).await.expect("feed").len(), 1);
+
+        // A wet reading arrives: only it is read, and the advice changes to wait.
+        reading(1, 30.0).await;
+        iterate(field_id, WakeReason::Data, &mut memory, &ctx)
+            .await
+            .expect("iterate");
+        let state = store
+            .field_state(field_id)
+            .await
+            .expect("read")
+            .expect("state");
+        assert_eq!(state.last_decision.as_deref(), Some("wait"));
+        assert_eq!(state.soil_moisture, Some(30.0));
+        assert_eq!(memory.moisture_newest_first(), vec![30.0, 18.0, 22.0]);
+        assert_eq!(store.feed(farmer_id, 5).await.expect("feed").len(), 2);
+    }
 }

@@ -14,6 +14,7 @@ INTERVAL="${LOAD_INTERVAL_SECS:-1}"
 DURATION="${LOAD_DURATION_SECS:-60}"
 MIN_STORED="${LOAD_MIN_STORED:-0.99}"          # share of acknowledged readings ingest must store
 MAX_LOOP_P99="${LOAD_MAX_LOOP_P99_SECS:-2}"    # loop p99 limit from the release gate
+MAX_R2D_P99="${LOAD_MAX_R2D_P99_SECS:-2}"      # reading → decision p99 limit (NFR-02)
 OUT="${LOAD_OUT_DIR:-backend/target/loadtest-report}"
 INGEST_METRICS=127.0.0.1:9111
 ENGINE_METRICS=127.0.0.1:9112
@@ -90,6 +91,8 @@ iterations=$(metric "$OUT/engine.prom" loop_iterations_total)
 loop_errors=$(metric "$OUT/engine.prom" loop_errors_total)
 loop_p99=$(metric "$OUT/engine.prom" loop_iteration_seconds 'quantile="0.99"')
 loop_p50=$(metric "$OUT/engine.prom" loop_iteration_seconds 'quantile="0.5"')
+r2d_p99=$(metric "$OUT/engine.prom" reading_to_decision_seconds 'quantile="0.99"')
+r2d_count=$(metric "$OUT/engine.prom" reading_to_decision_seconds_count)
 rate=$(awk -v s="$stored" -v d="$DURATION" 'BEGIN { printf "%.0f", s / d }')
 
 failures=()
@@ -102,7 +105,8 @@ pass() { awk "BEGIN { exit !($1) }" && echo 1 || echo 0; }
   echo "### Load test: $FIELDS fields, $((FIELDS * PER_FIELD)) devices, ${DURATION}s"
   echo
   echo "Published $published readings ($acked acknowledged by the broker); ingest stored $stored (~$rate/s)."
-  echo "Engine: $iterations loop iterations, p50 ${loop_p50}s, p99 ${loop_p99}s."
+  echo "Engine: $iterations loop iterations, p50 ${loop_p50}s, p99 ${loop_p99}s;"
+  echo "reading → decision p99 ${r2d_p99}s over $r2d_count iterations."
   echo
   echo "| | Gate |"
   echo "|---|---|"
@@ -112,6 +116,7 @@ pass() { awk "BEGIN { exit !($1) }" && echo 1 || echo 0; }
   check "$(pass "$loops == $FIELDS")" "a decision loop for every field ($loops / $FIELDS)"
   check "$(pass "$loop_errors == 0")" "no loop errors ($loop_errors)"
   check "$(pass "$loop_p99 <= $MAX_LOOP_P99")" "loop p99 ≤ ${MAX_LOOP_P99}s (${loop_p99}s)"
+  check "$(pass "$r2d_count > 0 && $r2d_p99 <= $MAX_R2D_P99")" "reading → decision p99 ≤ ${MAX_R2D_P99}s (${r2d_p99}s)"
 } >"$OUT/summary.md" # not a pipe: check() must run in this shell to record failures
 cat "$OUT/summary.md"
 [[ -n "${GITHUB_STEP_SUMMARY:-}" ]] && cat "$OUT/summary.md" >>"$GITHUB_STEP_SUMMARY"
