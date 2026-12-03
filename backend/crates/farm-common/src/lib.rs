@@ -14,5 +14,7 @@ pub mod model;
 pub mod schema;
 pub mod telemetry;
 
-pub use config::{AppEnv, Config, SchemaConfig, Secret, Uses, WorkerConfig};
+pub use config::{
+    AppEnv, AuthConfig, Config, OtpDelivery, SchemaConfig, Secret, Uses, WorkerConfig,
+};
 pub use db::Store;
