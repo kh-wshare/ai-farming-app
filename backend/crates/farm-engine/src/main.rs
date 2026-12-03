@@ -4,8 +4,9 @@ mod field_loop;
 mod memory;
 mod safety;
 mod scheduler;
+mod valve;
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use anyhow::Result;
 use farm_common::{Config, Store, Uses, WorkerConfig, messaging, model::WakeEvent, telemetry};
@@ -17,8 +18,8 @@ use uuid::Uuid;
 #[tokio::main]
 async fn main() -> Result<()> {
     let cfg = Config::from_env(Uses {
+        mqtt: true,
         nats: true,
-        ..Uses::default()
     })?;
     telemetry::init("farm-engine", cfg.metrics_addr)?;
 
@@ -30,12 +31,27 @@ async fn main() -> Result<()> {
     } = WorkerConfig::from_env()?;
 
     let store = Store::connect(&cfg).await?;
+    let notifier: Arc<dyn farm_notify::Notifier> = Arc::new(farm_notify::LogNotifier);
+    let valves = valve::Valves::connect(
+        &cfg,
+        format!("farm-engine-{me}-{}", Uuid::new_v4().simple()),
+        store.clone(),
+        notifier.clone(),
+        valve::Timing::default(),
+    );
+    if tokio::time::timeout(Duration::from_secs(10), valves.ready())
+        .await
+        .is_err()
+    {
+        tracing::warn!(host = %cfg.mqtt_host, "valve acks not subscribed yet; continuing");
+    }
     let ctx = Arc::new(field_loop::Ctx {
         store,
         model: Box::new(IrrigationBaseline::default()),
         guard: safety::Guard::default(),
-        notifier: Arc::new(farm_notify::LogNotifier),
+        notifier,
         db_permits: Semaphore::new(cfg.db_max_in_flight),
+        valves: Some(valves),
     });
 
     let nats = messaging::connect_nats(&cfg).await?;
