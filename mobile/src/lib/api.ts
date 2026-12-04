@@ -5,7 +5,8 @@ import type { SessionRefresher } from "./session-refresh";
 // Set EXPO_PUBLIC_API_URL to your machine's LAN address so a phone on the same Wi-Fi can reach it.
 
 /** What a feed item asks for: water now, watered automatically, or no watering needed. */
-export type FeedAction = "irrigate" | "auto" | "wait";
+/** `agronomist`: advice an agronomist changed (FR-15); its title is their text. */
+export type FeedAction = "irrigate" | "auto" | "wait" | "agronomist";
 
 export type FeedItem = {
   /** A timeuuid: the item's time is in it (advice.ts `timeuuidTime`). */

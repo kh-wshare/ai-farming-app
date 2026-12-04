@@ -7,6 +7,15 @@ VALUES (11111111-1111-1111-1111-111111111111, '+15555550100', 'Demo farmer', 'fa
 INSERT INTO farm.users_by_phone (phone, user_id)
 VALUES ('+15555550100', 11111111-1111-1111-1111-111111111111);
 
+-- Sign in to the web dashboard as the demo agronomist with +1 555 555 0101 (also fictional); they
+-- advise the demo farm (FR-15).
+INSERT INTO farm.users (user_id, phone, name, role, lang, created_at)
+VALUES (44444444-4444-4444-4444-444444444444, '+15555550101', 'Demo agronomist', 'agronomist', 'en', toTimestamp(now()));
+INSERT INTO farm.users_by_phone (phone, user_id)
+VALUES ('+15555550101', 44444444-4444-4444-4444-444444444444);
+INSERT INTO farm.advised_farms (agronomist_id, farm_id)
+VALUES (44444444-4444-4444-4444-444444444444, 22222222-2222-2222-2222-222222222222);
+
 INSERT INTO farm.farms_by_owner (owner_id, farm_id, name)
 VALUES (11111111-1111-1111-1111-111111111111, 22222222-2222-2222-2222-222222222222, 'Demo farm');
 

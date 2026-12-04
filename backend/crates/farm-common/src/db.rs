@@ -40,6 +40,7 @@ struct Statements {
     incr_evaluations: PreparedStatement,
     incr_decisions: PreparedStatement,
     insert_feed: PreparedStatement,
+    insert_review: PreparedStatement,
     get_feed: PreparedStatement,
     get_forecast: PreparedStatement,
     insert_forecast: PreparedStatement,
@@ -93,6 +94,9 @@ pub struct Contact {
 /// keeps the whole reason in `output`.
 pub const FEED_TITLE_MAX: usize = 60;
 pub const FEED_REASON_MAX: usize = 160;
+
+/// Watering advice under this confidence goes to the farm's agronomist for review (FR-15).
+pub const REVIEW_BELOW: f32 = 0.7;
 
 /// `s` cut to at most `max` characters, the last one "…" when it is cut.
 pub fn clip(s: &str, max: usize) -> Cow<'_, str> {
@@ -292,6 +296,25 @@ pub struct DecisionRecord<'a> {
     pub soil_moisture: Option<f32>,
     /// The decision gives held-back advice whose hold is over, so the hold is removed.
     pub ends_hold: bool,
+    /// Queue the decision for review by the agronomists of this farm ([`REVIEW_BELOW`]).
+    pub review_farm: Option<Uuid>,
+}
+
+/// A decision waiting for an agronomist (`review_by_farm`, FR-15).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct ReviewItem {
+    pub farm_id: Uuid,
+    pub decision_id: Uuid,
+    pub field_id: Uuid,
+    pub farmer_id: Option<Uuid>,
+    /// `low_confidence` (the engine) or `farmer_reported` (rejected with a note).
+    pub why: String,
+    /// The farmer's note, for `farmer_reported`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub title: String,
+    pub reason: String,
+    pub confidence: f32,
 }
 
 /// `field_state` as Q3 reads it; more columns than the tuple impls take.
@@ -356,6 +379,9 @@ impl Store {
             insert_feed: prepare(&session, t, Consistency::LocalQuorum, true,
                 "INSERT INTO feed_by_farmer (farmer_id, created_at, field_id, decision_id, title, reason, \
                  confidence, status, action, litres) VALUES (?, ?, ?, ?, ?, ?, ?, 'new', ?, ?)").await?,
+            insert_review: prepare(&session, t, Consistency::LocalQuorum, true,
+                "INSERT INTO review_by_farm (farm_id, decision_id, field_id, farmer_id, why, note, title, \
+                 reason, confidence) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").await?,
             get_feed: prepare(&session, t, Consistency::LocalOne, true,
                 "SELECT created_at, field_id, decision_id, title, reason, confidence, status, action, litres \
                  FROM feed_by_farmer WHERE farmer_id = ? LIMIT ?").await?,
@@ -606,7 +632,41 @@ impl Store {
             )
             .await?;
         }
+        if let Some(farm_id) = d.review_farm {
+            self.queue_review(&ReviewItem {
+                farm_id,
+                decision_id,
+                field_id: d.field_id,
+                farmer_id: d.farmer_id,
+                why: "low_confidence".into(),
+                note: None,
+                title: d.title.clone(),
+                reason: d.reason.clone(),
+                confidence: d.confidence,
+            })
+            .await?;
+        }
         Ok(decision_id)
+    }
+
+    /// Puts a decision in its farm's review queue. Idempotent on the decision.
+    pub async fn queue_review(&self, r: &ReviewItem) -> Result<()> {
+        self.exec(
+            &self.q.insert_review,
+            (
+                r.farm_id,
+                CqlTimeuuid::from(r.decision_id),
+                r.field_id,
+                r.farmer_id,
+                r.why.as_str(),
+                r.note.as_deref(),
+                r.title.as_str(),
+                r.reason.as_str(),
+                r.confidence,
+            ),
+        )
+        .await?;
+        Ok(())
     }
 
     /// Records a valve command as sent (attempt 1). `cmd_id` is a timeuuid (the decision_id).

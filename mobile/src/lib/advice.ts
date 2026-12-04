@@ -16,6 +16,7 @@ const BY_ACTION: Record<FeedAction, Look> = {
   irrigate: { icon: "water", tone: "water", label: "advice.action.irrigate" },
   auto: { icon: "sync-circle", tone: "water", label: "advice.action.auto" },
   wait: { icon: "checkmark-circle", tone: "success", label: "advice.action.wait" },
+  agronomist: { icon: "person-circle", tone: "default", label: "advice.action.agronomist" },
 };
 
 const BY_KIND: Record<NonNullable<FeedItem["kind"]>, Look> = {
@@ -26,12 +27,16 @@ const BY_KIND: Record<NonNullable<FeedItem["kind"]>, Look> = {
 
 /** The icon, colour and short label for advice; by kind for items older than `action`. */
 export function adviceLook(item: Pick<FeedItem, "action" | "kind">): Look {
-  return item.action ? BY_ACTION[item.action] : BY_KIND[item.kind ?? "irrigation"];
+  // An action newer than this app falls back to the kind's look.
+  return (item.action && BY_ACTION[item.action]) || BY_KIND[item.kind ?? "irrigation"];
 }
 
 export type Text = { key: MessageKey; params?: Record<string, string | number> };
 
-/** The headline in the farmer's language. Items older than `action` keep the server's title. */
+/**
+ * The headline in the farmer's language. Items older than `action`, and advice an agronomist
+ * wrote, keep the server's title.
+ */
 export function adviceTitle(
   item: Pick<FeedItem, "action" | "litres" | "title">,
   formatNumber: (n: number) => string

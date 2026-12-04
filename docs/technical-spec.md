@@ -173,6 +173,18 @@ Each iteration is an **evaluation**. When an evaluation produces a new recommend
 
 While a hold is on, the loop counts a proposal of that kind as an evaluation and does not record it, notify or command a valve, even on a Feedback wake. An answer to an older decision is stored but leaves the hold alone. A decision's `month` is taken from its timeuuid, so the API finds the decision's partition from the id alone.
 
+**Agronomist review (FR-15).** A decision joins its farm's review queue (`review_by_farm`, V012, 14-day TTL) when:
+
+- the loop recorded watering advice it did not carry out itself (not automated) with confidence under 0.7 (`REVIEW_BELOW`), `why = low_confidence`; or
+- the farmer rejected it with a note, `why = farmer_reported`, with the note.
+
+`GET /v1/review-queue` merges the queues of the farms the agronomist advises (`advised_farms`), newest first. `POST /v1/decisions/{decision_id}/override` records the answer in `decision_overrides` (2-year TTL) and takes the decision off the queue:
+
+- `approve` leaves the farmer's advice as it is;
+- `change` replaces the feed item's title with the agronomist's advice (at most 300 characters; the title shows the first 60) and its reason with their note, or "Your agronomist changed this advice." The item's action becomes `agronomist` and its litres are cleared, so the app shows it as the agronomist's advice and offers no watering. The update keeps the feed item's remaining TTL.
+
+The override does not change `decision_log`, which stays the record of what the AI decided (NFR-12). Metric: `overrides_total{action}`.
+
 ### 3.6 Safety guard rules (v1)
 
 | Rule | Check | On fail |
@@ -354,6 +366,11 @@ CREATE TABLE farm.advised_farms (agronomist_id uuid, farm_id uuid, PRIMARY KEY (
 CREATE TABLE farm.valve_commands (field_id uuid, month text, cmd_id timeuuid, device_id uuid, litres float, status text,
   attempts int, sent_at timestamp, expires_at timestamp, acked_at timestamp, litres_delivered float,
   PRIMARY KEY ((field_id, month), cmd_id)) WITH CLUSTERING ORDER BY (cmd_id DESC);          -- FR-11, TTL 2 years
+CREATE TABLE farm.review_by_farm (farm_id uuid, decision_id timeuuid, field_id uuid, farmer_id uuid, why text, note text,
+  title text, reason text, confidence float, PRIMARY KEY (farm_id, decision_id))
+  WITH CLUSTERING ORDER BY (decision_id DESC);                                               -- FR-15 queue, TTL 14 days
+CREATE TABLE farm.decision_overrides (field_id uuid, decision_id timeuuid, agronomist_id uuid, action text, advice text,
+  note text, at timestamp, PRIMARY KEY (field_id, decision_id));                             -- FR-15, TTL 2 years
 ```
 
 ### 4.3 Modeling rules
@@ -387,6 +404,9 @@ CREATE TABLE farm.valve_commands (field_id uuid, month text, cmd_id timeuuid, de
 | Q16 | Loop | `SELECT water_litres FROM field_counters WHERE field_id=? AND day=?` (daily water cap) | field_id, day | LOCAL_QUORUM | < 5 ms |
 | Q17 | Valve path | `INSERT INTO valve_commands (...)`, then `UPDATE valve_commands SET status=?, ... WHERE field_id=? AND month=? AND cmd_id=?` on ack or timeout | field_id, month | LOCAL_QUORUM | < 3 ms |
 | Q18 | Valve path | `UPDATE field_counters SET water_litres = water_litres + ?, actions_taken = actions_taken + 1 ...` on `done`; `alerts_sent + 1` on an alert | field_id, day | LOCAL_QUORUM | < 3 ms |
+| Q19 | Loop, API | `INSERT INTO review_by_farm (...)` (unsure advice, or a farmer's reject with a note) | farm_id | LOCAL_QUORUM | < 3 ms |
+| Q20 | API | `SELECT farm_id FROM advised_farms WHERE agronomist_id=?`, then `SELECT ... FROM review_by_farm WHERE farm_id=? LIMIT ?` per farm (review queue) | agronomist_id / farm_id | LOCAL_ONE | < 5 ms |
+| Q21 | API | `INSERT INTO decision_overrides (...)`, `DELETE FROM review_by_farm WHERE farm_id=? AND decision_id=?` and, for a change, `UPDATE feed_by_farmer USING TTL ? SET title=?, reason=?, action='agronomist', litres=null ...` | field_id / farm_id / farmer_id | LOCAL_QUORUM | < 3 ms |
 
 Driver settings: token-aware + shard-aware load balancing, prepared statements cached at startup, speculative execution for idempotent reads only (after 10 ms), per-request timeout 200 ms, connection pool per shard.
 
@@ -427,7 +447,9 @@ Driver settings: token-aware + shard-aware load balancing, prepared statements c
 | GET | `/v1/decisions/{decision_id}` | A decision from the caller's feed: action, litres, reason, the safety checks it passed (the guard runs them in a fixed order and stores the one that stopped it), rain and water used, the field's target band and hourly soil moisture for the 24 h before it | farmer, manager |
 | GET | `/v1/fields/{field_id}/decisions?limit=` | A field's decisions from this month and the last, newest first (limit ≤ 50) | farmer, manager, agronomist |
 | POST | `/v1/decisions/{decision_id}/feedback` | `{"action": "accept" \| "reject" \| "snooze", "note": "..."}` | farmer, manager |
-| POST | `/v1/decisions/{decision_id}/override` | Agronomist override with note | agronomist |
+| GET | `/v1/advised-farms` | The farms the agronomist advises, by name, with their fields (name, crop) | agronomist |
+| GET | `/v1/review-queue?limit=50` | Decisions waiting for review on those farms, newest first (limit 1–100): why (`low_confidence` \| `farmer_reported`), the farmer's note, title, reason, confidence, farm, field and crop | agronomist |
+| POST | `/v1/decisions/{decision_id}/override` | `{"field_id": "...", "action": "approve" \| "change", "advice": "...", "note": "..."}`. `change` needs `advice` (≤ 300) and replaces the farmer's feed item; `note` ≤ 500. 404 when the agronomist does not advise the field or the decision is not in its log | agronomist |
 | POST | `/v1/fields/{field_id}/photos` | Leaf photo → 202 + job id; result via push and `/v1/jobs/{id}` | farmer |
 | POST | `/v1/assistant/messages` | Q&A, streamed as Server-Sent Events | farmer, manager |
 | GET | `/v1/farms/{farm_id}/export` | Data export (NFR-11) | owner |

@@ -23,6 +23,12 @@ test("each action has its own icon, and only 'water now' asks to water", () => {
   assert.equal(icons.size, 3);
   assert.equal(adviceLook({ action: "wait" }).tone, "success");
   assert.equal(adviceLook({ kind: "pest" }).icon, "bug-outline", "older items: by kind");
+  assert.equal(adviceLook({ action: "agronomist" }).label, "advice.action.agronomist");
+  assert.equal(
+    adviceLook({ action: "pruning" as never, kind: "pest" }).icon,
+    "bug-outline",
+    "an action this app does not know: by kind"
+  );
   assert.equal(asksToWater({ action: "irrigate" }), true);
   assert.equal(asksToWater({ action: "auto" }), false);
   assert.equal(asksToWater({ action: "wait" }), false);
@@ -35,6 +41,10 @@ test("titles are in the farmer's language, older items keep the server's", () =>
     params: { litres: "1,100" },
   });
   assert.deepEqual(adviceTitle({ action: "wait", title: "x" }, n), { key: "advice.noWater" });
+  assert.equal(
+    adviceTitle({ action: "agronomist", title: "Skip watering today" }, n),
+    "Skip watering today"
+  );
   assert.equal(adviceTitle({ title: "Water now: 900 L" }, n), "Water now: 900 L");
 });
 
