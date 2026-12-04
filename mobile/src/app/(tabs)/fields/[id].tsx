@@ -2,7 +2,8 @@
 //
 // Soil moisture, its target band, the daily water limit and automation come from farm-api's
 // field state, and the devices from its device list. A soil reading can be entered by hand.
-// Water used, soil temperature, the moisture chart and decisions have no route yet: the sample
+// Its decisions come from the field's history route. Water used, soil temperature and the
+// moisture chart have no route yet: the sample
 // fields show sample values, and other fields leave them out.
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { Card, Chip, Spinner, Tabs, Typography } from "heroui-native";
@@ -28,6 +29,7 @@ import {
   sampleFieldDetail,
 } from "@/lib/sample-data";
 import { useDevices } from "@/lib/use-devices";
+import { useFieldDecisions } from "@/lib/use-field-decisions";
 import { useFieldState } from "@/lib/use-field-state";
 import { useFieldSummary } from "@/lib/use-fields";
 
@@ -46,6 +48,7 @@ export default function FieldScreen(): JSX.Element {
   const { state: live, savedAt, reload } = useFieldState(id);
   const field = useFieldSummary(id);
   const devices = useDevices(id, sample?.devices ?? null);
+  const history = useFieldDecisions(id);
 
   if (field === undefined) {
     return (
@@ -79,11 +82,12 @@ export default function FieldScreen(): JSX.Element {
   const subtitle = `${field.crop} · ${field.stage} · ${field.area_ha.toLocaleString(locale)} ha`;
   const openDecision = (d: DecisionSummary) => {
     if (d.decision_id === SAMPLE_ADVICE_ID) router.push(adviceHref({ decision_id: "" }));
+    else if (history) router.push(adviceHref(d));
   };
   const addDevice = () => router.push(pairHref(id));
   const devicesCard =
     devices === null ? <Spinner /> : <DevicesCard devices={devices} onAdd={addDevice} />;
-  const decisions = sample?.decisions ?? [];
+  const decisions = history ?? sample?.decisions ?? [];
 
   return (
     <SafeAreaView className="flex-1 bg-background" edges={["top"]}>

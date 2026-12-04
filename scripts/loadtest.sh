@@ -18,9 +18,14 @@ MAX_R2D_P99="${LOAD_MAX_R2D_P99_SECS:-2}"      # reading → decision p99 limit 
 VALVES="${LOAD_VALVES:-1}"                      # 1: every field gets a valve, answered by valve-sim
 MAX_DB_READ_P99_MS="${LOAD_MAX_DB_READ_P99_MS:-}"   # DB p99 limits; empty = report only (staging
 MAX_DB_WRITE_P99_MS="${LOAD_MAX_DB_WRITE_P99_MS:-}" # release gate: 5 ms read, 3 ms write)
+FEED_REQUESTS="${LOAD_FEED_REQUESTS:-2000}"      # GET /v1/feed calls after the readings
+FEED_CONCURRENCY="${LOAD_FEED_CONCURRENCY:-20}"
+MAX_FEED_P95_MS="${LOAD_MAX_FEED_P95_MS:-300}"   # NFR-03
 OUT="${LOAD_OUT_DIR:-backend/target/loadtest-report}"
 INGEST_METRICS=127.0.0.1:9111
 ENGINE_METRICS=127.0.0.1:9112
+API_METRICS=127.0.0.1:9113
+API_ADDR=127.0.0.1:8098 # not 8080, so a dev API can keep running
 
 # Fail before the build if the containers are down (seed.sh reaches ScyllaDB through compose).
 # Skipped when CQLSH points seed.sh at a database outside docker compose.
@@ -46,7 +51,7 @@ fi
 BIN=backend/target/loadtest
 echo "→ building (profile loadtest)"
 cargo build --quiet --manifest-path backend/Cargo.toml --profile loadtest \
-  -p farm-ingest -p farm-engine -p farm-loadsim
+  -p farm-ingest -p farm-engine -p farm-loadsim -p farm-api
 
 rm -rf "$OUT" && mkdir -p "$OUT"
 CSV="$OUT/devices.csv"
@@ -67,9 +72,15 @@ if [[ "$VALVES" == 1 ]]; then
   "$BIN/valve-sim" >"$OUT/valve-sim.log" 2>&1 &
   pids+=($!)
 fi
+# farm-api for the feed check, with a key of its own that feed-load signs tokens with.
+head -c 48 /dev/urandom | base64 >"$OUT/jwt.secret"
+HTTP_ADDR="$API_ADDR" METRICS_ADDR="$API_METRICS" JWT_SECRET_FILE="$OUT/jwt.secret" RUST_LOG=warn \
+  "$BIN/farm-api" >"$OUT/api.log" 2>&1 &
+pids+=($!)
 
 for _ in $(seq 60); do
   grep -q '"subscribed"' "$OUT/ingest.log" && curl -sf "http://$ENGINE_METRICS/metrics" >/dev/null &&
+    curl -sf "http://$API_ADDR/health" >/dev/null &&
     { [[ "$VALVES" != 1 ]] || grep -q 'valve-sim ready' "$OUT/valve-sim.log"; } && break
   for p in "${pids[@]}"; do kill -0 "$p" 2>/dev/null || { echo "✗ a service exited:"; tail -20 "$OUT"/*.log; exit 1; }; done
   sleep 0.5
@@ -113,6 +124,22 @@ if [[ "$VALVES" == 1 ]]; then
   done
 fi
 
+# NFR-03: the feed under load, now that the farmers' feeds have items.
+echo "→ GET /v1/feed × $FEED_REQUESTS, $FEED_CONCURRENCY at a time"
+FEED_API_URL="http://$API_ADDR" FEED_JWT_SECRET_FILE="$OUT/jwt.secret" SIM_DEVICES_FILE="$CSV" \
+  FEED_REQUESTS="$FEED_REQUESTS" FEED_CONCURRENCY="$FEED_CONCURRENCY" \
+  "$BIN/feed-load" >"$OUT/feed-load.log" 2>&1 || true
+feed=$(grep -E '^feed requests=' "$OUT/feed-load.log" | tail -1 || true)
+[[ -n "$feed" ]] || { echo "✗ feed-load did not finish"; tail -20 "$OUT/feed-load.log" "$OUT/api.log"; exit 1; }
+field() { grep -oE "$1=[0-9.]+" <<<"$feed" | cut -d= -f2; }
+feed_errors=$(field errors)
+feed_p50=$(field p50_ms)
+feed_p95=$(field p95_ms)
+curl -sf "http://$API_METRICS/metrics" >"$OUT/api.prom" || true
+# Server side, from the API's own histogram (seconds → ms).
+feed_server_p95=$(awk -v s="$(metric "$OUT/api.prom" http_request_duration_seconds 'route="/v1/feed";status="200";quantile="0.95"')" \
+  'BEGIN { printf "%.1f", s * 1000 }')
+
 stored=$(metric "$OUT/ingest.prom" readings_accepted_total)
 rejected=$(metric "$OUT/ingest.prom" readings_rejected_total)
 loops=$(metric "$OUT/engine.prom" loops_owned)
@@ -141,6 +168,7 @@ loop_p99=$loop_p99
 r2d_p99=$r2d_p99
 db_read_p99_ms=$db_read_p99
 db_write_p99_ms=$db_write_p99
+feed_p95_ms=$feed_p95
 commands=$commands
 RESULTS
 
@@ -157,6 +185,7 @@ pass() { awk "BEGIN { exit !($1) }" && echo 1 || echo 0; }
   echo "Engine: $iterations loop iterations, p50 ${loop_p50}s, p99 ${loop_p99}s;"
   echo "reading → decision p99 ${r2d_p99}s over $r2d_count iterations."
   echo "DB p99: read ${db_read_p99} ms, write ${db_write_p99} ms."
+  echo "Feed: $FEED_REQUESTS requests, $FEED_CONCURRENCY at a time: p50 ${feed_p50} ms, p95 ${feed_p95} ms (server side ${feed_server_p95} ms)."
   if [[ "$VALVES" == 1 ]]; then echo "Valves: $commands commands sent, $watered watered, $no_ack unanswered."; fi
   echo
   echo "| | Gate |"
@@ -168,6 +197,7 @@ pass() { awk "BEGIN { exit !($1) }" && echo 1 || echo 0; }
   check "$(pass "$loop_errors == 0")" "no loop errors ($loop_errors)"
   check "$(pass "$loop_p99 <= $MAX_LOOP_P99")" "loop p99 ≤ ${MAX_LOOP_P99}s (${loop_p99}s)"
   check "$(pass "$r2d_count > 0 && $r2d_p99 <= $MAX_R2D_P99")" "reading → decision p99 ≤ ${MAX_R2D_P99}s (${r2d_p99}s)"
+  check "$(pass "$feed_errors == 0 && $feed_p95 <= $MAX_FEED_P95_MS")" "feed p95 ≤ ${MAX_FEED_P95_MS} ms, no errors (${feed_p95} ms, $feed_errors errors)"
   if [[ "$VALVES" == 1 ]]; then
     check "$(pass "$commands > 0 && $watered == $commands && $no_ack == 0")" "every valve command watered ($watered / $commands)"
   fi

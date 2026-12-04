@@ -64,6 +64,8 @@ fn decision(field_id: Uuid, farmer_id: Option<Uuid>, title: &str) -> DecisionRec
         confidence: 0.91,
         model_version: "it-1",
         guard_result: "advise",
+        action: "irrigate",
+        litres: Some(1200.0),
         title: title.into(),
         reason: "Soil is dry".into(),
         soil_moisture: Some(18.0),

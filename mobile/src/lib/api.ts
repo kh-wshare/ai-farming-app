@@ -1,7 +1,11 @@
 // Thin client for farm-api (tech spec §6.2).
 // Set EXPO_PUBLIC_API_URL to your machine's LAN address so a phone on the same Wi-Fi can reach it.
 
+/** What a feed item asks for: water now, watered automatically, or no watering needed. */
+export type FeedAction = "irrigate" | "auto" | "wait";
+
 export type FeedItem = {
+  /** A timeuuid: the item's time is in it (advice.ts `timeuuidTime`). */
   created_at: string;
   field_id: string;
   decision_id: string;
@@ -11,9 +15,40 @@ export type FeedItem = {
   status: "new" | "accepted" | "rejected" | "snoozed";
   /** Decision kind; the feed returns only irrigation advice for now. */
   kind?: "irrigation" | "pest" | "fertilizer";
+  /** Absent on items written before farm-api stored it. */
+  action?: FeedAction;
   /** Water amount and run time, when the advice is to irrigate. */
   litres?: number;
   minutes?: number;
+};
+
+/** A decision as `GET /v1/fields/{id}/decisions` lists it. */
+export type DecisionView = {
+  decision_id: string;
+  decided_at: string | null;
+  kind: string;
+  /** `other`: a proposal this app version does not know. */
+  action: FeedAction | "other";
+  litres: number | null;
+  confidence: number;
+  reason: string;
+  model_version: string;
+  /** The safety guard's result: `automate`, `not_an_action`, or the check that stopped it. */
+  guard: string;
+  checks_passed: string[];
+  feedback: "accept" | "reject" | "snooze" | null;
+  rain_12h_mm: number | null;
+  water_used_today: number | null;
+};
+
+/** `GET /v1/decisions/{id}`: a decision from the farmer's feed, with what explains it. */
+export type DecisionDetail = DecisionView & {
+  field_id: string;
+  title: string;
+  status: FeedItem["status"];
+  target: { low: number; high: number } | null;
+  /** Hourly soil moisture in the 24 h up to the decision; hours without readings are left out. */
+  moisture_24h: { at: string; pct: number }[];
 };
 
 export type User = {
@@ -214,6 +249,15 @@ export const api = {
     request<{ items: FeedItem[] }>(
       "GET",
       `/v1/feed?farmer_id=${encodeURIComponent(farmerId)}&limit=${limit}`
+    ),
+
+  decision: (decisionId: string) =>
+    request<DecisionDetail>("GET", `/v1/decisions/${encodeURIComponent(decisionId)}`),
+
+  fieldDecisions: (fieldId: string, limit = 20) =>
+    request<{ items: DecisionView[] }>(
+      "GET",
+      `/v1/fields/${encodeURIComponent(fieldId)}/decisions?limit=${limit}`
     ),
 
   fieldState: (fieldId: string) =>

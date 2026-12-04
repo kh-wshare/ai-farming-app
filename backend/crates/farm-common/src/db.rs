@@ -56,6 +56,9 @@ struct Statements {
     incr_water: PreparedStatement,
     incr_alerts: PreparedStatement,
     get_feed_item: PreparedStatement,
+    get_feed_decision: PreparedStatement,
+    get_logged_decision: PreparedStatement,
+    get_field_decisions: PreparedStatement,
     get_decision: PreparedStatement,
     set_decision_feedback: PreparedStatement,
     set_feed_status: PreparedStatement,
@@ -108,6 +111,63 @@ pub struct FeedItem {
     pub reason: String,
     pub confidence: f32,
     pub status: String,
+    /// `irrigate`, `auto` or `wait`; absent on items written before V008.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub litres: Option<f32>,
+}
+
+/// A `decision_log` row as the API shows it (tech spec §3.5).
+#[derive(Debug, Clone)]
+pub struct LoggedDecision {
+    pub decision_id: Uuid,
+    pub kind: String,
+    /// JSON: what the loop looked at (moisture, rain, water used today).
+    pub inputs: Option<String>,
+    /// JSON: the model's [`crate::model::Proposal`].
+    pub output: Option<String>,
+    pub confidence: f32,
+    pub model_version: String,
+    pub guard_result: String,
+    /// The farmer's answer: `accept`, `reject` or `snooze`.
+    pub feedback: Option<String>,
+}
+
+type LoggedRow = (
+    CqlTimeuuid,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<f32>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+impl From<LoggedRow> for LoggedDecision {
+    fn from(r: LoggedRow) -> Self {
+        Self {
+            decision_id: Uuid::from(r.0),
+            kind: r.1.unwrap_or_default(),
+            inputs: r.2,
+            output: r.3,
+            confidence: r.4.unwrap_or_default(),
+            model_version: r.5.unwrap_or_default(),
+            guard_result: r.6.unwrap_or_default(),
+            feedback: r.7,
+        }
+    }
+}
+
+/// A decision in its farmer's feed, with its log row.
+#[derive(Debug, Clone)]
+pub struct FeedDecision {
+    pub field_id: Uuid,
+    pub title: String,
+    pub reason: String,
+    pub status: String,
+    pub log: LoggedDecision,
 }
 
 /// A valve command as stored in `valve_commands` (FR-11).
@@ -177,6 +237,9 @@ pub struct DecisionRecord<'a> {
     pub confidence: f32,
     pub model_version: &'a str,
     pub guard_result: &'a str,
+    /// The feed item's `action`: `irrigate`, `auto` or `wait`.
+    pub action: &'a str,
+    pub litres: Option<f32>,
     pub title: String,
     pub reason: String,
     pub soil_moisture: Option<f32>,
@@ -245,9 +308,9 @@ impl Store {
                 "UPDATE field_counters SET decisions = decisions + 1 WHERE field_id = ? AND day = ?").await?,
             insert_feed: prepare(&session, t, Consistency::LocalQuorum, true,
                 "INSERT INTO feed_by_farmer (farmer_id, created_at, field_id, decision_id, title, reason, \
-                 confidence, status) VALUES (?, ?, ?, ?, ?, ?, ?, 'new')").await?,
+                 confidence, status, action, litres) VALUES (?, ?, ?, ?, ?, ?, ?, 'new', ?, ?)").await?,
             get_feed: prepare(&session, t, Consistency::LocalOne, true,
-                "SELECT created_at, field_id, decision_id, title, reason, confidence, status \
+                "SELECT created_at, field_id, decision_id, title, reason, confidence, status, action, litres \
                  FROM feed_by_farmer WHERE farmer_id = ? LIMIT ?").await?,
             get_forecast: prepare(&session, t, Consistency::LocalOne, true,
                 "SELECT forecast_at, hour, rain_mm, temp_c, humidity, wind_kmh FROM weather_by_cell \
@@ -286,6 +349,15 @@ impl Store {
             get_feed_item: prepare(&session, t, Consistency::LocalQuorum, true,
                 "SELECT field_id, decision_id, TTL(title) FROM feed_by_farmer \
                  WHERE farmer_id = ? AND created_at = ?").await?,
+            get_feed_decision: prepare(&session, t, Consistency::LocalOne, true,
+                "SELECT field_id, decision_id, title, reason, status FROM feed_by_farmer \
+                 WHERE farmer_id = ? AND created_at = ?").await?,
+            get_logged_decision: prepare(&session, t, Consistency::LocalOne, true,
+                "SELECT decision_id, kind, inputs, output, confidence, model_version, guard_result, feedback \
+                 FROM decision_log WHERE field_id = ? AND month = ? AND decision_id = ?").await?,
+            get_field_decisions: prepare(&session, t, Consistency::LocalOne, true,
+                "SELECT decision_id, kind, inputs, output, confidence, model_version, guard_result, feedback \
+                 FROM decision_log WHERE field_id = ? AND month = ? LIMIT ?").await?,
             get_decision: prepare(&session, t, Consistency::LocalQuorum, true,
                 "SELECT kind, TTL(kind) FROM decision_log WHERE field_id = ? AND month = ? AND decision_id = ?").await?,
             set_decision_feedback: prepare(&session, t, Consistency::LocalQuorum, true,
@@ -472,6 +544,8 @@ impl Store {
                     clip(&d.title, FEED_TITLE_MAX).as_ref(),
                     clip(&d.reason, FEED_REASON_MAX).as_ref(),
                     d.confidence,
+                    d.action,
+                    d.litres,
                 ),
             )
             .await?;
@@ -925,6 +999,83 @@ impl Store {
         Ok(())
     }
 
+    /// The farmer's decision `decision_id`, from their feed and the decision log. `None` for
+    /// anyone else's, or one that has expired.
+    pub async fn feed_decision(
+        &self,
+        farmer_id: Uuid,
+        decision_id: Uuid,
+    ) -> Result<Option<FeedDecision>> {
+        let Some(month) = timeuuid_month(decision_id) else {
+            return Ok(None);
+        };
+        let tid = CqlTimeuuid::from(decision_id);
+        type FeedRow = (
+            Option<Uuid>,
+            Option<CqlTimeuuid>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let rows = self
+            .exec(&self.q.get_feed_decision, (farmer_id, tid))
+            .await?
+            .into_rows_result()?;
+        let Some((Some(field_id), Some(id), title, reason, status)) =
+            rows.maybe_first_row::<FeedRow>()?
+        else {
+            return Ok(None);
+        };
+        if Uuid::from(id) != decision_id {
+            return Ok(None);
+        }
+        let rows = self
+            .exec(&self.q.get_logged_decision, (field_id, month.as_str(), tid))
+            .await?
+            .into_rows_result()?;
+        let Some(log) = rows
+            .maybe_first_row::<LoggedRow>()?
+            .map(LoggedDecision::from)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(FeedDecision {
+            field_id,
+            title: title.unwrap_or_default(),
+            reason: reason.unwrap_or_default(),
+            status: status.unwrap_or_else(|| "new".into()),
+            log,
+        }))
+    }
+
+    /// A field's newest decisions in the given months (`'2026-12'`), newest first, at most
+    /// `limit` in all. Pass the months newest first.
+    pub async fn field_decisions(
+        &self,
+        field_id: Uuid,
+        months: &[String],
+        limit: usize,
+    ) -> Result<Vec<LoggedDecision>> {
+        let mut out = Vec::new();
+        for month in months {
+            if out.len() >= limit {
+                break;
+            }
+            let left = i32::try_from(limit - out.len()).unwrap_or(i32::MAX);
+            let rows = self
+                .exec(
+                    &self.q.get_field_decisions,
+                    (field_id, month.as_str(), left),
+                )
+                .await?
+                .into_rows_result()?;
+            for r in rows.rows::<LoggedRow>()? {
+                out.push(LoggedDecision::from(r?));
+            }
+        }
+        Ok(out)
+    }
+
     /// Q11: newest recommendations for a farmer.
     pub async fn feed(&self, farmer_id: Uuid, limit: i32) -> Result<Vec<FeedItem>> {
         type Row = (
@@ -935,6 +1086,8 @@ impl Store {
             Option<String>,
             Option<f32>,
             Option<String>,
+            Option<String>,
+            Option<f32>,
         );
         let rows = self
             .exec(&self.q.get_feed, (farmer_id, limit))
@@ -951,6 +1104,8 @@ impl Store {
                 reason: r.4.unwrap_or_default(),
                 confidence: r.5.unwrap_or_default(),
                 status: r.6.unwrap_or_else(|| "new".into()),
+                action: r.7.filter(|a| !a.is_empty()),
+                litres: r.8,
             });
         }
         Ok(out)
@@ -1004,10 +1159,15 @@ pub fn month_key(t: DateTime<Utc>) -> String {
     format!("{:04}-{:02}", t.year(), t.month())
 }
 
+/// A timeuuid's time; `None` for an id that is not a timeuuid.
+pub fn timeuuid_time(id: Uuid) -> Option<DateTime<Utc>> {
+    let (secs, nanos) = id.get_timestamp()?.to_unix();
+    DateTime::from_timestamp(i64::try_from(secs).ok()?, nanos)
+}
+
 /// The month bucket of a timeuuid's time; `None` for an id that is not a timeuuid.
 pub fn timeuuid_month(id: Uuid) -> Option<String> {
-    let (secs, nanos) = id.get_timestamp()?.to_unix();
-    DateTime::from_timestamp(i64::try_from(secs).ok()?, nanos).map(month_key)
+    timeuuid_time(id).map(month_key)
 }
 
 /// The `valve_commands` month of a command: from its timeuuid, else when it was sent.

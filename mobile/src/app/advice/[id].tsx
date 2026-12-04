@@ -1,33 +1,38 @@
 // Screen 3 · Advice detail: why, chart, safety checks, auto-water switch (design canvas; FR-09,
 // FR-10, FR-11). Opened from Home, Alerts and a field's decisions.
 //
-// The feed item gives the action, reason and confidence. The reasoning, moisture history and
-// guard results come from decision_log, which farm-api does not serve yet, so they are shown
-// only for the sample advice. Automation comes from the field's live state when it loads.
+// The feed item gives the action, reason and confidence. The reasons, the moisture chart and the
+// safety checks come from `GET /v1/decisions/{id}` when it answers; offline, the screen shows the
+// feed item's reason only. Automation comes from the field's live state when it loads.
 import { Ionicons } from "@expo/vector-icons";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import { Button, Card, Skeleton, Switch, Typography, useThemeColor, useToast } from "heroui-native";
-import { type JSX, useState } from "react";
+import { type JSX, useEffect, useState } from "react";
 import { ScrollView, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 
-import { IconTile } from "@/components/icon-tile";
+import { IconTile, type IoniconName } from "@/components/icon-tile";
 import { MoistureChart } from "@/components/moisture-chart";
 import { type BarTone, ProgressBar } from "@/components/progress-bar";
 import { ReportWrongDialog } from "@/components/report-wrong-dialog";
 import { ScreenHeader } from "@/components/screen-header";
 import { TextLink } from "@/components/text-link";
-import { api, type FeedItem } from "@/lib/api";
+import {
+  adviceTitle,
+  asksToWater,
+  CHECK_LABEL,
+  notAutomaticBecause,
+  type Reason,
+  reasons,
+  timeuuidTime,
+} from "@/lib/advice";
+import { api, type DecisionDetail, type FeedItem } from "@/lib/api";
 import { useFeed } from "@/lib/feed";
 import { type MessageKey, timeAgo, useI18n } from "@/lib/i18n";
-import {
-  SAMPLE_ADVICE_DETAIL,
-  SAMPLE_ADVICE_ID,
-  sampleAdvice,
-  sampleField,
-} from "@/lib/sample-data";
+import { SAMPLE_ADVICE_DETAIL, SAMPLE_ADVICE_ID, sampleAdvice } from "@/lib/sample-data";
 import { useAnswer } from "@/lib/use-answer";
 import { useFieldState } from "@/lib/use-field-state";
+import { useFieldSummary } from "@/lib/use-fields";
 
 type Level = { min: number; label: MessageKey; tone: BarTone; text: string };
 
@@ -54,16 +59,20 @@ export default function AdviceScreen(): JSX.Element {
   const [sample] = useState(() => sampleAdvice());
 
   const isSample = id === SAMPLE_ADVICE_ID;
-  const advice = isSample ? sample : feed.items.find((i) => i.decision_id === id);
+  const detail = useDecision(isSample ? undefined : id);
+  // Opened from a field's history, the decision may be older than the feed's newest items.
+  const advice = isSample
+    ? sample
+    : (feed.items.find((i) => i.decision_id === id) ?? (detail ? feedItemOf(detail) : undefined));
 
   return (
     <SafeAreaView className="bg-background" style={{ flex: 1 }} edges={["top", "bottom"]}>
       {advice ? (
-        <AdviceDetail advice={advice} isSample={isSample} />
+        <AdviceDetail advice={advice} isSample={isSample} detail={detail ?? null} />
       ) : (
         <View className="gap-4 px-4 pt-2">
           <ScreenHeader title={t("advice.title.irrigation")} onBack={() => router.back()} />
-          {feed.state === "loading" ? (
+          {feed.state === "loading" || detail === undefined ? (
             <Skeleton className="h-40 w-full rounded-3xl" />
           ) : (
             <Card>
@@ -78,7 +87,44 @@ export default function AdviceScreen(): JSX.Element {
   );
 }
 
-function AdviceDetail({ advice, isSample }: { advice: FeedItem; isSample: boolean }): JSX.Element {
+/**
+ * The decision's explanation from farm-api: undefined while it loads, null when it can't be
+ * reached or is not the farmer's.
+ */
+function useDecision(id: string | undefined): DecisionDetail | null | undefined {
+  const [found, setFound] = useState<{ id: string; detail: DecisionDetail | null }>();
+  useEffect(() => {
+    if (!id) return;
+    let current = true;
+    api
+      .decision(id)
+      .then((detail) => current && setFound({ id, detail }))
+      .catch(() => current && setFound({ id, detail: null }));
+    return () => {
+      current = false;
+    };
+  }, [id]);
+  if (!id) return null;
+  return found && found.id === id ? found.detail : undefined;
+}
+
+function feedItemOf(d: DecisionDetail): FeedItem {
+  return {
+    created_at: d.decision_id,
+    field_id: d.field_id,
+    decision_id: d.decision_id,
+    title: d.title,
+    reason: d.reason,
+    confidence: d.confidence,
+    status: d.status,
+    action: d.action === "other" ? undefined : d.action,
+    litres: d.litres ?? undefined,
+  };
+}
+
+type Props = { advice: FeedItem; isSample: boolean; detail: DecisionDetail | null };
+
+function AdviceDetail({ advice, isSample, detail: live }: Props): JSX.Element {
   const router = useRouter();
   const { toast } = useToast();
   const { t, locale } = useI18n();
@@ -86,8 +132,22 @@ function AdviceDetail({ advice, isSample }: { advice: FeedItem; isSample: boolea
   const [reporting, setReporting] = useState(false);
 
   const kind = advice.kind ?? "irrigation";
-  const detail = isSample ? SAMPLE_ADVICE_DETAIL : null;
-  const field = sampleField(advice.field_id);
+  const sample = isSample ? SAMPLE_ADVICE_DETAIL : null;
+  const field = useFieldSummary(advice.field_id);
+  const title = adviceTitle(advice, (n) => n.toLocaleString(locale));
+  const why: Reason[] = live ? reasons(live) : [];
+  const chart = sample
+    ? { points: sample.moisture_24h, target: sample.target_pct }
+    : live && live.moisture_24h.length >= 2
+      ? { points: live.moisture_24h.map((p) => p.pct), target: live.target?.low ?? 0 }
+      : null;
+  const checks = sample
+    ? sample.checks
+    : (live?.checks_passed ?? []).flatMap((c) => {
+        const key = CHECK_LABEL[c];
+        return key ? [t(key)] : [];
+      });
+  const notAuto = live ? notAutomaticBecause(live) : null;
   const level = confidenceLevel(advice.confidence);
   const percent = Math.round(advice.confidence * 100);
 
@@ -127,7 +187,9 @@ function AdviceDetail({ advice, isSample }: { advice: FeedItem; isSample: boolea
     }
   }
 
-  const subtitle = [field?.name, timeAgo(advice.created_at, t)].filter(Boolean).join(" · ");
+  const at = timeuuidTime(advice.created_at) ?? advice.created_at;
+  const subtitle = [field?.name, timeAgo(at, t)].filter(Boolean).join(" · ");
+  const waters = asksToWater(advice);
   const isOpen = advice.status === "new";
 
   return (
@@ -142,9 +204,11 @@ function AdviceDetail({ advice, isSample }: { advice: FeedItem; isSample: boolea
         <Card>
           <Card.Body className="gap-3">
             <Typography.Heading type="h3">
-              {advice.litres !== undefined
-                ? t("advice.waterNow", { litres: advice.litres.toLocaleString(locale) })
-                : advice.title}
+              {typeof title === "string"
+                ? advice.litres !== undefined
+                  ? t("advice.waterNow", { litres: advice.litres.toLocaleString(locale) })
+                  : title
+                : t(title.key, title.params)}
             </Typography.Heading>
             {advice.minutes !== undefined && (
               <Typography.Paragraph color="muted">
@@ -166,8 +230,8 @@ function AdviceDetail({ advice, isSample }: { advice: FeedItem; isSample: boolea
         <Card>
           <Card.Body className="gap-4">
             <Typography.Heading type="h5">{t("advice.why")}</Typography.Heading>
-            {detail ? (
-              detail.reasons.map((r) => (
+            {sample ? (
+              sample.reasons.map((r) => (
                 <View key={r.lead} className="flex-row gap-3">
                   <IconTile icon={r.icon} tone={r.tone} />
                   <Typography.Paragraph className="flex-1">
@@ -177,21 +241,39 @@ function AdviceDetail({ advice, isSample }: { advice: FeedItem; isSample: boolea
                 </View>
               ))
             ) : (
-              <Typography.Paragraph>{advice.reason}</Typography.Paragraph>
+              <>
+                {why.map((r) => (
+                  <View key={r.lead.key} className="flex-row gap-3">
+                    <IconTile icon={r.icon as IoniconName} tone={r.tone} />
+                    <Typography.Paragraph className="flex-1">
+                      <Typography weight="bold">{t(r.lead.key, r.lead.params)}</Typography>
+                      {r.rest ? ` ${t(r.rest.key, r.rest.params)}` : ""}
+                    </Typography.Paragraph>
+                  </View>
+                ))}
+                <Typography.Paragraph color={why.length > 0 ? "muted" : undefined}>
+                  {advice.reason}
+                </Typography.Paragraph>
+              </>
             )}
-            {detail && <MoistureChart points={detail.moisture_24h} target={detail.target_pct} />}
+            {chart && <MoistureChart points={chart.points} target={chart.target} />}
           </Card.Body>
         </Card>
 
-        {detail && detail.checks.length > 0 && (
+        {(checks.length > 0 || notAuto) && (
           <Card>
             <Card.Body className="gap-3">
-              <Typography.Heading type="h5">{t("advice.checksPassed")}</Typography.Heading>
-              <View className="flex-row flex-wrap gap-2">
-                {detail.checks.map((check) => (
-                  <CheckChip key={check}>{check}</CheckChip>
-                ))}
-              </View>
+              {checks.length > 0 && (
+                <>
+                  <Typography.Heading type="h5">{t("advice.checksPassed")}</Typography.Heading>
+                  <View className="flex-row flex-wrap gap-2">
+                    {checks.map((check) => (
+                      <CheckChip key={check}>{check}</CheckChip>
+                    ))}
+                  </View>
+                </>
+              )}
+              {notAuto && <Typography.Paragraph color="muted">{t(notAuto)}</Typography.Paragraph>}
             </Card.Body>
           </Card>
         )}
@@ -226,7 +308,7 @@ function AdviceDetail({ advice, isSample }: { advice: FeedItem; isSample: boolea
             >
               {t("home.later")}
             </Button>
-            {kind === "irrigation" && (
+            {waters && (
               <Button
                 size="lg"
                 className="flex-1"

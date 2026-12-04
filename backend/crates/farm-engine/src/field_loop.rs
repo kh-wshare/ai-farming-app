@@ -261,6 +261,11 @@ async fn iterate(field_id: Uuid, reason: WakeReason, memory: &mut Memory, ctx: &
 
     // Remember, then act: the command carries the decision's id.
     let automate = verdict == Verdict::Automate;
+    let (action, litres) = match &proposal {
+        Proposal::Irrigate { litres, .. } if automate => ("auto", Some(*litres)),
+        Proposal::Irrigate { litres, .. } => ("irrigate", Some(*litres)),
+        Proposal::Wait { .. } => ("wait", None),
+    };
     let (title, reason_text) = match &proposal {
         Proposal::Irrigate { litres, reason, .. } if automate => (
             format!("Watering automatically: {litres:.0} L"),
@@ -287,6 +292,8 @@ async fn iterate(field_id: Uuid, reason: WakeReason, memory: &mut Memory, ctx: &
         confidence: proposal.confidence(),
         model_version: ctx.model.version(),
         guard_result: verdict.label(),
+        action,
+        litres,
         title: title.clone(),
         reason: reason_text.clone(),
         soil_moisture: state.soil_moisture,
