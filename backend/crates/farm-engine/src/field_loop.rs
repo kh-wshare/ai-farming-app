@@ -13,7 +13,7 @@ use anyhow::Result;
 use chrono::{DateTime, Timelike, Utc};
 use farm_common::{
     Store,
-    db::DecisionRecord,
+    db::{DecisionRecord, REVIEW_BELOW},
     model::{FieldState, ForecastHour, Proposal, WakeReason},
 };
 use farm_models::{Decide, DecisionInput};
@@ -308,6 +308,14 @@ async fn iterate(field_id: Uuid, reason: WakeReason, memory: &mut Memory, ctx: &
         reason: reason_text.clone(),
         soil_moisture: state.soil_moisture,
         ends_hold,
+        // Advice to water that the model is unsure of goes to the farm's agronomist (FR-15);
+        // automatic watering is already done, so there is nothing to review.
+        review_farm: match &proposal {
+            Proposal::Irrigate { confidence, .. } if !automate && *confidence < REVIEW_BELOW => {
+                state.farm_id
+            }
+            _ => None,
+        },
     };
     let (decision_id, ()) = tokio::try_join!(store.record_decision(&record, now), write_observed)?;
 
@@ -484,6 +492,7 @@ mod tests {
     struct Seeded {
         store: Store,
         field_id: Uuid,
+        farm_id: Uuid,
         farmer_id: Uuid,
         sensor: Uuid,
         now: DateTime<Utc>,
@@ -557,6 +566,7 @@ mod tests {
             let seeded = Self {
                 store,
                 field_id,
+                farm_id,
                 farmer_id,
                 sensor,
                 now,
@@ -601,6 +611,68 @@ mod tests {
             _ => std::env::var(key).ok(),
         })
         .expect("config")
+    }
+
+    /// The farm's review queue (FR-15) as `(decision_id, why)`.
+    async fn review_queue(store: &Store, farm_id: Uuid) -> Vec<(Uuid, String)> {
+        store
+            .session()
+            .query_unpaged(
+                "SELECT blobAsUuid(timeuuidAsBlob(decision_id)), why FROM review_by_farm WHERE farm_id = ?",
+                (farm_id,),
+            )
+            .await
+            .expect("review_by_farm")
+            .into_rows_result()
+            .expect("rows")
+            .rows::<(Uuid, String)>()
+            .expect("typed")
+            .map(|r| r.expect("row"))
+            .collect()
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ScyllaDB with the schema applied: run `make it`"]
+    async fn unsure_advice_goes_to_the_review_queue() {
+        // One reading, 3 points under the band: confidence 0.65, under REVIEW_BELOW.
+        let unsure = Seeded::new(&test_config(false), false, None, &[(20, 22.0)]).await;
+        let mut memory = Memory::default();
+        iterate(
+            unsure.field_id,
+            WakeReason::Data,
+            &mut memory,
+            &unsure.ctx(None),
+        )
+        .await
+        .expect("iterate");
+        let feed = unsure.store.feed(unsure.farmer_id, 5).await.expect("feed");
+        assert_eq!(feed.len(), 1);
+        assert!(feed[0].confidence < REVIEW_BELOW, "{}", feed[0].confidence);
+        assert_eq!(
+            review_queue(&unsure.store, unsure.farm_id).await,
+            vec![(feed[0].decision_id, "low_confidence".to_owned())]
+        );
+
+        // Two readings and a clear deficit: sure enough, nothing to review.
+        let sure = Seeded::new(&test_config(false), false, None, &[(50, 22.0), (20, 18.0)]).await;
+        let mut memory = Memory::default();
+        iterate(
+            sure.field_id,
+            WakeReason::Data,
+            &mut memory,
+            &sure.ctx(None),
+        )
+        .await
+        .expect("iterate");
+        assert_eq!(
+            sure.store
+                .feed(sure.farmer_id, 5)
+                .await
+                .expect("feed")
+                .len(),
+            1
+        );
+        assert_eq!(review_queue(&sure.store, sure.farm_id).await, vec![]);
     }
 
     /// One loop against a live ScyllaDB with the schema applied; ignored by a plain `cargo test`.

@@ -70,6 +70,7 @@ fn decision(field_id: Uuid, farmer_id: Option<Uuid>, title: &str) -> DecisionRec
         reason: "Soil is dry".into(),
         soil_moisture: Some(18.0),
         ends_hold: false,
+        review_farm: None,
     }
 }
 

@@ -17,7 +17,7 @@ use axum::{
 };
 use chrono::{DateTime, Datelike, Duration, Utc};
 use farm_common::{
-    db::{Feedback, HoldChange, LoggedDecision, month_key, timeuuid_time},
+    db::{Feedback, HoldChange, LoggedDecision, ReviewItem, month_key, timeuuid_time},
     model::{FieldState, Hold, Proposal, guard, manual_device_id},
 };
 use serde::{Deserialize, Serialize};
@@ -149,6 +149,25 @@ pub async fn feedback(
     app.store
         .record_feedback(&decision, &feedback, &hold)
         .await?;
+    // "This advice is wrong" with a note goes to the farm's agronomist (FR-15).
+    if let (Action::Reject, Some(note), Some(farm_id)) =
+        (req.action, note, state.as_ref().and_then(|s| s.farm_id))
+        && let Some(d) = app.store.feed_decision(user.user_id, decision_id).await?
+    {
+        app.store
+            .queue_review(&ReviewItem {
+                farm_id,
+                decision_id,
+                field_id: decision.field_id,
+                farmer_id: Some(user.user_id),
+                why: "farmer_reported".into(),
+                note: Some(note.to_owned()),
+                title: d.title,
+                reason: d.reason,
+                confidence: d.log.confidence,
+            })
+            .await?;
+    }
     metrics::counter!("feedback_total", "action" => req.action.as_str()).increment(1);
     tracing::info!(%decision_id, field_id = %decision.field_id, action = req.action.as_str(), "feedback recorded");
     Ok(Json(FeedbackAnswer {

@@ -11,6 +11,7 @@ mod error;
 mod farms;
 mod http_metrics;
 mod push_tokens;
+mod review;
 mod weather;
 
 use std::{net::SocketAddr, sync::Arc};
@@ -39,6 +40,7 @@ pub struct AppState {
     pub store: Store,
     pub auth: Arc<Auth>,
     pub farms: FarmStore,
+    pub review: review::ReviewStore,
     /// Wakes a field's loop after a manual reading. `None` in route tests.
     pub nats: Option<async_nats::Client>,
 }
@@ -59,12 +61,14 @@ async fn main() -> Result<()> {
     };
     let auth = Auth::new(&auth_cfg, sms, &store, cfg.db_timeout).await?;
     let farms = FarmStore::prepare(store.session().clone(), cfg.db_timeout).await?;
+    let review = review::ReviewStore::prepare(store.session().clone(), cfg.db_timeout).await?;
     let nats = farm_common::messaging::connect_nats(&cfg).await?;
 
     let app = router(AppState {
         store,
         auth: Arc::new(auth),
         farms,
+        review,
         nats: Some(nats),
     });
     let addr: SocketAddr = cfg.http_addr;
@@ -94,6 +98,12 @@ fn router(state: AppState) -> Router {
         .route(
             "/v1/fields/{field_id}/decisions",
             get(decisions::field_decisions),
+        )
+        .route("/v1/advised-farms", get(review::list_farms))
+        .route("/v1/review-queue", get(review::queue))
+        .route(
+            "/v1/decisions/{decision_id}/override",
+            post(review::override_decision),
         )
         .route("/v1/push-tokens", post(push_tokens::register))
         .route("/v1/push-tokens/{token}", delete(push_tokens::remove))
@@ -213,10 +223,14 @@ mod tests {
         let farms = FarmStore::prepare(store.session().clone(), cfg.db_timeout)
             .await
             .expect("farm store");
+        let review = review::ReviewStore::prepare(store.session().clone(), cfg.db_timeout)
+            .await
+            .expect("review store");
         let state = AppState {
             store,
             auth: Arc::new(auth),
             farms,
+            review,
             nats: None,
         };
         let raw = SessionBuilder::new()
@@ -429,6 +443,7 @@ mod tests {
                     reason: "Rain expected".into(),
                     soil_moisture: Some(30.0),
                     ends_hold: false,
+                    review_farm: None,
                 },
                 Utc::now(),
             )
@@ -571,6 +586,7 @@ mod tests {
             reason: "Soil is dry".into(),
             soil_moisture: Some(18.0),
             ends_hold: false,
+            review_farm: None,
         }
     }
 
@@ -1563,5 +1579,203 @@ mod tests {
         assert_eq!(body["items"][0]["decision_id"], decision_id.to_string());
         let (status, _) = call(&app, "GET", &history, Some(&stranger), None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ScyllaDB with the schema applied: run `make it`"]
+    async fn agronomists_review_and_override_advice() {
+        let (app, state, raw) = app().await;
+        let (farm_id, field_id, farmer_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        for (cql, ok) in [(
+            "INSERT INTO farms_by_owner (owner_id, farm_id, name) VALUES (?, ?, 'Hill farm')",
+            "farm",
+        )] {
+            raw.query_unpaged(cql, (farmer_id, farm_id))
+                .await
+                .expect(ok);
+        }
+        raw.query_unpaged(
+            "INSERT INTO fields_by_farm (farm_id, field_id, name, crop) VALUES (?, ?, 'East block', 'maize')",
+            (farm_id, field_id),
+        )
+        .await
+        .expect("field");
+        raw.query_unpaged(
+            "INSERT INTO field_state (field_id, farm_id, farmer_id, crop, stage) VALUES (?, ?, ?, 'maize', 'vegetative')",
+            (field_id, farm_id, farmer_id),
+        )
+        .await
+        .expect("field_state");
+        let now = Utc::now();
+        // The engine queues advice it is unsure of.
+        let unsure = state
+            .store
+            .record_decision(
+                &DecisionRecord {
+                    confidence: 0.62,
+                    review_farm: Some(farm_id),
+                    ..irrigate(field_id, farmer_id)
+                },
+                now,
+            )
+            .await
+            .expect("unsure decision");
+        // A sure one is not queued until the farmer says it is wrong.
+        let reported = state
+            .store
+            .record_decision(&irrigate(field_id, farmer_id), now)
+            .await
+            .expect("reported decision");
+        let farmer = token(&state, farmer_id, Role::Farmer);
+        let (status, body) = call(
+            &app,
+            "POST",
+            &format!("/v1/decisions/{reported}/feedback"),
+            Some(&farmer),
+            Some(json!({ "action": "reject", "note": "It rained last night" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // Farmers have no queue; an agronomist sees only the farms they advise.
+        let (status, _) = call(&app, "GET", "/v1/review-queue", Some(&farmer), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let agronomist_id = Uuid::new_v4();
+        let agronomist = token(&state, agronomist_id, Role::Agronomist);
+        let (_, body) = call(&app, "GET", "/v1/review-queue", Some(&agronomist), None).await;
+        assert_eq!(body["items"], json!([]));
+        raw.query_unpaged(
+            "INSERT INTO advised_farms (agronomist_id, farm_id) VALUES (?, ?)",
+            (agronomist_id, farm_id),
+        )
+        .await
+        .expect("advised_farms");
+
+        let (status, body) = call(&app, "GET", "/v1/advised-farms", Some(&agronomist), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["items"][0]["name"], "Hill farm");
+        assert_eq!(body["items"][0]["fields"][0]["name"], "East block");
+
+        let (status, body) = call(&app, "GET", "/v1/review-queue", Some(&agronomist), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let items = body["items"].as_array().expect("items");
+        assert_eq!(items.len(), 2, "{body}");
+        assert_eq!(
+            items[0]["decision_id"],
+            reported.to_string(),
+            "newest first"
+        );
+        assert_eq!(items[0]["why"], "farmer_reported");
+        assert_eq!(items[0]["note"], "It rained last night");
+        assert_eq!(items[1]["decision_id"], unsure.to_string());
+        assert_eq!(items[1]["why"], "low_confidence");
+        assert_eq!(
+            (
+                &items[1]["farm_name"],
+                &items[1]["field_name"],
+                &items[1]["crop"]
+            ),
+            (&json!("Hill farm"), &json!("East block"), &json!("maize"))
+        );
+
+        // A change needs the new advice; a stranger's override finds nothing.
+        let override_uri = |id: Uuid| format!("/v1/decisions/{id}/override");
+        let (status, body) = call(
+            &app,
+            "POST",
+            &override_uri(reported),
+            Some(&agronomist),
+            Some(json!({ "field_id": field_id, "action": "change" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        let stranger = token(&state, Uuid::new_v4(), Role::Agronomist);
+        let (status, _) = call(
+            &app,
+            "POST",
+            &override_uri(unsure),
+            Some(&stranger),
+            Some(json!({ "field_id": field_id, "action": "approve" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Approve keeps the advice; change replaces it in the farmer's feed.
+        let (status, body) = call(
+            &app,
+            "POST",
+            &override_uri(unsure),
+            Some(&agronomist),
+            Some(json!({ "field_id": field_id, "action": "approve" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, body) = call(
+            &app,
+            "POST",
+            &override_uri(reported),
+            Some(&agronomist),
+            Some(json!({
+                "field_id": field_id,
+                "action": "change",
+                "advice": "Skip watering today",
+                "note": "The rain filled the root zone."
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let (_, body) = call(&app, "GET", "/v1/review-queue", Some(&agronomist), None).await;
+        assert_eq!(body["items"], json!([]), "both reviewed");
+        let (_, body) = call(&app, "GET", "/v1/feed", Some(&farmer), None).await;
+        let feed = body["items"].as_array().expect("feed");
+        let item = |id: Uuid| {
+            feed.iter()
+                .find(|i| i["decision_id"] == id.to_string())
+                .expect("feed item")
+        };
+        let changed = item(reported);
+        assert_eq!(
+            (
+                &changed["title"],
+                &changed["reason"],
+                &changed["action"],
+                &changed["status"]
+            ),
+            (
+                &json!("Skip watering today"),
+                &json!("The rain filled the root zone."),
+                &json!("agronomist"),
+                &json!("new")
+            )
+        );
+        assert_eq!(item(unsure)["action"], "irrigate", "approved: unchanged");
+
+        let rows = raw
+            .query_unpaged(
+                "SELECT agronomist_id, action, advice FROM decision_overrides WHERE field_id = ?",
+                (field_id,),
+            )
+            .await
+            .expect("overrides")
+            .into_rows_result()
+            .expect("rows");
+        let mut overrides: Vec<(Uuid, String, Option<String>)> = rows
+            .rows()
+            .expect("typed")
+            .map(|r| r.expect("row"))
+            .collect();
+        overrides.sort_by(|a, b| a.1.cmp(&b.1));
+        assert_eq!(
+            overrides,
+            vec![
+                (agronomist_id, "approve".into(), None),
+                (
+                    agronomist_id,
+                    "change".into(),
+                    Some("Skip watering today".into())
+                ),
+            ]
+        );
     }
 }
