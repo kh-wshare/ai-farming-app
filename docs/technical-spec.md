@@ -84,7 +84,7 @@ stateDiagram-v2
 
 ### 3.3 Wake events
 
-- Ingest publishes `wake.<shard>` on NATS (`shard = hash(field_id) % 1024`) with `{field_id, reason, ts}`.
+- Ingest publishes `wake.<shard>` on NATS (`shard = hash(field_id) % 1024`) with `{field_id, reason, ts}`. The API publishes the same event when a farmer enters a reading by hand; if NATS is down the reading is still stored and the 15-minute timer picks it up.
 - Workers subscribe to the shards they own. Events for the same field are **coalesced**: if a loop is busy, further wakes only set a "dirty" flag, so a burst of 10 readings causes one extra iteration, not 10.
 - A timer wakes every loop at least every 15 minutes, so a lost event delays a decision but never drops it.
 
@@ -394,6 +394,7 @@ Driver settings: token-aware + shard-aware load balancing, prepared statements c
 | `farm/{farm_id}/device/{device_id}/ack` | valve → cloud | 1 | `{"cmd_id": "<uuid>", "status": "done", "litres_delivered": 1185}` |
 
 - Devices authenticate with per-device credentials (mTLS cert or key); the broker ACL lets a device publish only under its own topic.
+- Each device carries a QR label with its id and kind, which the app scans to pair it: JSON `{"device_id": "<uuid>", "kind": "soil|valve|weather"}`, or `aifarming://device/<uuid>?kind=<kind>`. A label with only the bare id also works; the farmer then picks the kind.
 - De-duplication key: `(device_id, ts)`; `seq` detects gaps.
 - Gateways buffer up to 72 h of readings when offline and replay in order.
 - Commands carry `cmd_id` (idempotency) and `expires_at`; a valve ignores expired commands.
@@ -409,6 +410,7 @@ Driver settings: token-aware + shard-aware load balancing, prepared statements c
 | GET / POST | `/v1/farms/{farm_id}/fields` | List / create fields | farmer, manager |
 | PATCH | `/v1/fields/{field_id}` | Update crop, stage, thresholds, automation opt-in (needs `max_litres_day` > 0) | farmer, manager |
 | GET / POST | `/v1/fields/{field_id}/devices` | List devices with last-seen and battery / pair a device (QR code); the device key is returned once | farmer, manager |
+| POST | `/v1/fields/{field_id}/readings` | Soil moisture measured by hand (`soil_moisture` 0–100, optional `measured_at` up to 7 days old), for a field without a sensor. Stored under a per-field manual device id and wakes the field's loop | farmer, manager |
 | GET | `/v1/fields/{field_id}/state` | Current state + last decision | farmer, manager, agronomist |
 | POST | `/v1/fields/{field_id}/readings` | Manual reading (no sensor) | farmer |
 | GET | `/v1/feed?cursor=` | Recommendations feed (paged, < 50 KB). Fetching it marks the app as synced | farmer, manager |
