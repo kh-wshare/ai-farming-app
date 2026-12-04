@@ -20,7 +20,7 @@ A Trello card moves to **Done** only when all of these are true.
 ## Mobile and web
 
 10. Built with HeroUI components (`heroui-native`, `@heroui/react`) and theme tokens, no hard-coded colours.
-11. Text contrast ≥ 4.5:1, touch targets ≥ 44 px, works at phone width.
+11. Text contrast ≥ 4.5:1 (`make contrast` checks the theme tokens), touch targets ≥ 44 px, works at phone width.
 12. Works offline where the design says so (cached data, queued actions).
 13. Screenshots in the PR; the design canvas is updated if the screen changed.
 
