@@ -1,6 +1,7 @@
 import { Alert, Avatar, Button, Card, Chip, Skeleton, Toast, useTheme } from '@heroui/react'
 import { useCallback, useEffect, useState } from 'react'
 import { type AdvisedFarm, ApiError, type QueueItem, type User, api, resume, signOut } from './api'
+import { OutbreakMap } from './outbreak-map'
 import { ReviewQueue } from './review-queue'
 import { SignIn } from './sign-in'
 
@@ -151,6 +152,7 @@ function Dashboard({ user, themeButton, onSignOut }: { user: User; themeButton: 
       ) : (
         !error && <Skeleton className="h-64 rounded-3xl" />
       )}
+      {farms && farms.length > 0 && <OutbreakMap farms={farms} />}
       <p className="text-xs text-muted">
         Signed in as {user.name || user.phone}.{' '}
         <Chip size="sm" variant="soft">

@@ -99,10 +99,34 @@ export type QueueItem = {
   crop: string
 }
 
+export type LatLon = { lat: number; lon: number }
+
 export type AdvisedFarm = {
   farm_id: string
   name: string
-  fields: { field_id: string; name: string; crop: string }[]
+  /** `location`: the middle of the field's boundary; null without one. */
+  fields: { field_id: string; name: string; crop: string; location: LatLon | null }[]
+}
+
+/** A pest or disease outbreak in a region the agronomist's fields are in. */
+export type Outbreak = {
+  /** Whole-degree square, e.g. `11:104`. */
+  region_id: string
+  week: string
+  reported_at: string | null
+  pest: string
+  /** 0–1; 1 when an agronomist confirmed it. */
+  confidence: number
+  /** `agronomist` or `photo`. */
+  source: string
+  /** The field's middle on your farms; elsewhere the middle of its ~11 km weather cell. */
+  location: LatLon | null
+  /** On a farm you advise: only then are the field, farm and note included. */
+  advised: boolean
+  field_id?: string
+  farm_name?: string
+  field_name?: string
+  note?: string
 }
 
 export const api = {
@@ -113,6 +137,10 @@ export const api = {
     keep(await send<Session>('POST', '/v1/auth/verify', { phone, code }, false)),
   advisedFarms: () => authed<{ items: AdvisedFarm[] }>('GET', '/v1/advised-farms'),
   reviewQueue: (limit = 50) => authed<{ items: QueueItem[] }>('GET', `/v1/review-queue?limit=${limit}`),
+  outbreaks: (weeks = 4) =>
+    authed<{ items: Outbreak[]; regions: string[] }>('GET', `/v1/outbreaks?weeks=${weeks}`),
+  reportOutbreak: (fieldId: string, pest: string, note: string) =>
+    authed<Outbreak>('POST', `/v1/fields/${fieldId}/outbreaks`, { pest, note: note || undefined }),
   approve: (item: QueueItem) =>
     authed('POST', `/v1/decisions/${item.decision_id}/override`, { field_id: item.field_id, action: 'approve' }),
   change: (item: QueueItem, advice: string, note: string) =>

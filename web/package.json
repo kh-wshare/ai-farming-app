@@ -13,11 +13,14 @@
     "@heroui/react": "^3.2.8",
     "@heroui/styles": "^3.2.8",
     "@tailwindcss/vite": "^4.3.5",
+    "leaflet": "^1.9.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
+    "react-leaflet": "^5.0.0",
     "tailwindcss": "^4.3.5"
   },
   "devDependencies": {
+    "@types/leaflet": "^1.9.23",
     "@types/node": "^26.6.6",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",

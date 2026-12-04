@@ -67,3 +67,32 @@ body {
   background: var(--background);
   color: var(--foreground);
 }
+
+/* Outbreak map (outbreak-map.tsx). Leaflet draws markers as SVG with presentation attributes;
+   these rules override them with the theme's tokens, so the map follows light and dark mode. */
+.map-field {
+  stroke: var(--accent-foreground);
+  stroke-width: 2;
+  fill: var(--accent);
+  fill-opacity: 1;
+}
+.map-outbreak {
+  stroke: var(--danger);
+  stroke-width: 2;
+  fill: var(--danger);
+  fill-opacity: 0.6;
+}
+.map-outbreak-nearby {
+  stroke: var(--danger);
+  stroke-width: 3;
+  stroke-dasharray: 5 4;
+  fill: var(--danger);
+  fill-opacity: 0.12;
+}
+.map-region {
+  stroke: var(--muted);
+  stroke-width: 1.5;
+  stroke-dasharray: 8 6;
+  fill: var(--muted);
+  fill-opacity: 0.04;
+}

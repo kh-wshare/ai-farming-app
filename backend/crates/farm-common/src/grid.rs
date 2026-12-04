@@ -23,6 +23,13 @@ pub fn cell_center(cell: &str) -> Option<(f64, f64)> {
     ok.then(|| ((f64::from(lat) + 0.5) / 10.0, (f64::from(lon) + 0.5) / 10.0))
 }
 
+/// The outbreak region (tech spec §3.8) holding a cell: its whole-degree square, about 110 km
+/// across, e.g. `"11:104"` for cell `"115:1049"`. `None` for an id that is not a cell.
+pub fn region_of(cell: &str) -> Option<String> {
+    let (lat, lon) = cell_center(cell)?;
+    Some(format!("{}:{}", lat.floor() as i32, lon.floor() as i32))
+}
+
 /// The `weather_cells` shard a cell is listed in (FNV-1a: stable across processes).
 pub fn cell_shard(cell: &str) -> i32 {
     let mut hash: u32 = 0x811c_9dc5;
@@ -58,6 +65,19 @@ mod tests {
         assert_eq!(cell_center("cell-demo"), None);
         assert_eq!(cell_center("900:0"), None);
         assert_eq!(cell_center("1:2:3"), None);
+    }
+
+    #[test]
+    fn regions_are_whole_degrees() {
+        assert_eq!(region_of("115:1049").as_deref(), Some("11:104"));
+        assert_eq!(
+            region_of(&cell_for(11.99, 104.01)).as_deref(),
+            Some("11:104")
+        );
+        assert_eq!(region_of("-1:-1").as_deref(), Some("-1:-1"));
+        assert_eq!(region_of(&cell_for(-0.95, 0.05)).as_deref(), Some("-1:0"));
+        assert_eq!(region_of("cell-demo"), None);
+        assert_eq!(region_of(""), None);
     }
 
     #[test]
