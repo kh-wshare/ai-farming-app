@@ -335,3 +335,78 @@ async fn count_evaluation_increments_without_a_decision() {
     assert_eq!(evaluations.0, 2);
     assert_eq!(decisions, None);
 }
+
+/// A user row as sign-up writes it, so `contact` finds them.
+async fn insert_user(raw: &Session) -> Uuid {
+    let id = Uuid::new_v4();
+    raw.query_unpaged(
+        "INSERT INTO users (user_id, phone, role) VALUES (?, '+85512345678', 'farmer')",
+        (id,),
+    )
+    .await
+    .expect("insert user");
+    id
+}
+
+#[tokio::test]
+#[ignore = "needs ScyllaDB with the schema applied: run `make it`"]
+async fn a_push_token_belongs_to_the_last_user_who_registered_it() {
+    let (store, raw) = connect().await;
+    let (first, second) = (insert_user(&raw).await, insert_user(&raw).await);
+    let phone = format!("shared-phone-{}", Uuid::new_v4());
+    let tokens = |user| {
+        let store = &store;
+        async move {
+            store
+                .contact(user)
+                .await
+                .expect("contact")
+                .expect("user")
+                .push_tokens
+        }
+    };
+
+    // The first farmer's session expires on the phone, so the app cannot remove the token; then
+    // someone else signs in on it.
+    store
+        .save_push_token(first, &phone, "android", Utc::now())
+        .await
+        .expect("first registers");
+    store
+        .save_push_token(second, &phone, "android", Utc::now())
+        .await
+        .expect("second registers");
+    assert!(
+        tokens(first).await.is_empty(),
+        "taken from the first farmer"
+    );
+    assert_eq!(tokens(second).await, std::slice::from_ref(&phone));
+    assert_eq!(
+        store.push_token_owner(&phone).await.expect("owner"),
+        Some(second)
+    );
+
+    // A stale removal by the first farmer leaves the second one's registration alone.
+    store
+        .remove_push_token(first, &phone)
+        .await
+        .expect("stale remove");
+    assert_eq!(tokens(second).await, std::slice::from_ref(&phone));
+    assert_eq!(
+        store.push_token_owner(&phone).await.expect("owner"),
+        Some(second)
+    );
+
+    // Renewing keeps it; signing out clears it.
+    store
+        .save_push_token(second, &phone, "android", Utc::now())
+        .await
+        .expect("renew");
+    assert_eq!(tokens(second).await, std::slice::from_ref(&phone));
+    store
+        .remove_push_token(second, &phone)
+        .await
+        .expect("sign out");
+    assert!(tokens(second).await.is_empty());
+    assert_eq!(store.push_token_owner(&phone).await.expect("owner"), None);
+}
