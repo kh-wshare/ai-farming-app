@@ -68,6 +68,9 @@ struct Statements {
     get_push_tokens: PreparedStatement,
     insert_push_token: PreparedStatement,
     delete_push_token: PreparedStatement,
+    get_push_token_owner: PreparedStatement,
+    insert_push_token_owner: PreparedStatement,
+    delete_push_token_owner: PreparedStatement,
     update_last_sync: PreparedStatement,
     count_notifications: PreparedStatement,
     insert_notification: PreparedStatement,
@@ -377,6 +380,12 @@ impl Store {
                 "INSERT INTO push_tokens (user_id, device_token, platform, updated_at) VALUES (?, ?, ?, ?)").await?,
             delete_push_token: prepare(&session, t, Consistency::LocalQuorum, true,
                 "DELETE FROM push_tokens WHERE user_id = ? AND device_token = ?").await?,
+            get_push_token_owner: prepare(&session, t, Consistency::LocalQuorum, true,
+                "SELECT user_id FROM push_token_owner WHERE device_token = ?").await?,
+            insert_push_token_owner: prepare(&session, t, Consistency::LocalQuorum, true,
+                "INSERT INTO push_token_owner (device_token, user_id, updated_at) VALUES (?, ?, ?)").await?,
+            delete_push_token_owner: prepare(&session, t, Consistency::LocalQuorum, true,
+                "DELETE FROM push_token_owner WHERE device_token = ?").await?,
             update_last_sync: prepare(&session, t, Consistency::LocalOne, true,
                 "UPDATE users SET last_sync_at = ? WHERE user_id = ?").await?,
             count_notifications: prepare(&session, t, Consistency::LocalQuorum, true,
@@ -928,7 +937,10 @@ impl Store {
         }))
     }
 
-    /// Registers (or renews, resetting its 60-day TTL) a phone's push token.
+    /// Registers (or renews, resetting its 60-day TTL) a phone's push token. A token belongs to
+    /// the last user who registered it: registering one that another user holds takes it from
+    /// them. A phone signed out with an expired session cannot remove its token, and the next
+    /// person to sign in on it must not get the first one's notifications.
     pub async fn save_push_token(
         &self,
         user_id: Uuid,
@@ -936,16 +948,37 @@ impl Store {
         platform: &str,
         now: DateTime<Utc>,
     ) -> Result<()> {
-        self.exec(&self.q.insert_push_token, (user_id, token, platform, now))
-            .await?;
+        if let Some(previous) = self.push_token_owner(token).await?
+            && previous != user_id
+        {
+            self.exec(&self.q.delete_push_token, (previous, token))
+                .await?;
+        }
+        let owner = self.exec(&self.q.insert_push_token_owner, (token, user_id, now));
+        let row = self.exec(&self.q.insert_push_token, (user_id, token, platform, now));
+        tokio::try_join!(owner, row)?;
         Ok(())
     }
 
-    /// Forgets a push token: on sign-out, or when FCM says it is no longer registered.
+    /// Forgets a push token: on sign-out, or when FCM says it is no longer registered. The
+    /// token's owner is cleared only if it is still `user_id`.
     pub async fn remove_push_token(&self, user_id: Uuid, token: &str) -> Result<()> {
         self.exec(&self.q.delete_push_token, (user_id, token))
             .await?;
+        if self.push_token_owner(token).await? == Some(user_id) {
+            self.exec(&self.q.delete_push_token_owner, (token,)).await?;
+        }
         Ok(())
+    }
+
+    /// The user a push token belongs to now (V009). `None` for tokens registered before V009
+    /// until their app registers them again.
+    pub async fn push_token_owner(&self, token: &str) -> Result<Option<Uuid>> {
+        let rows = self
+            .exec(&self.q.get_push_token_owner, (token,))
+            .await?
+            .into_rows_result()?;
+        Ok(rows.maybe_first_row::<(Uuid,)>()?.map(|(u,)| u))
     }
 
     /// The user's app has just fetched the feed.
