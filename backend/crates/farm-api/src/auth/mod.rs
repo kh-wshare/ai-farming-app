@@ -38,8 +38,8 @@ pub struct Auth {
     pub delivery: OtpDelivery,
     /// The SMS gateway, for `OTP_DELIVERY=sms`.
     pub sms: Arc<dyn SmsSender>,
-    /// Local only: `(phone in E.164, code)` that always gets this code (`OTP_TEST_PHONE`).
-    pub test_login: Option<(String, String)>,
+    /// Local only: `(phones in E.164, code)`; these phones always get this code (`OTP_TEST_PHONE`).
+    pub test_login: Option<(Vec<String>, String)>,
 }
 
 impl Auth {
@@ -61,13 +61,17 @@ impl Auth {
         };
         let test_login = match &cfg.test_login {
             Some(t) => {
-                let Some(phone) = otp::normalize_phone(&t.phone) else {
-                    anyhow::bail!(
-                        "OTP_TEST_PHONE must be in international format, e.g. +85512345678"
-                    );
-                };
-                tracing::warn!(%phone, "OTP_TEST_PHONE: this phone always gets OTP_TEST_CODE (local only)");
-                Some((phone, t.code.clone()))
+                let mut phones = Vec::new();
+                for raw in t.phone.split(',') {
+                    let Some(phone) = otp::normalize_phone(raw) else {
+                        anyhow::bail!(
+                            "OTP_TEST_PHONE must be phone numbers in international format, comma-separated, e.g. +85512345678,+15555550101"
+                        );
+                    };
+                    tracing::warn!(%phone, "OTP_TEST_PHONE: this phone always gets OTP_TEST_CODE (local only)");
+                    phones.push(phone);
+                }
+                Some((phones, t.code.clone()))
             }
             None => None,
         };

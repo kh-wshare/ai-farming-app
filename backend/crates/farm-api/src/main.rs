@@ -864,14 +864,14 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "needs ScyllaDB with the schema applied: run `make it`"]
-    async fn the_test_phone_always_gets_the_fixed_code() {
-        let (test_phone, other) = (random_phone(), random_phone());
+    async fn the_test_phones_always_get_the_fixed_code() {
+        let (test_phone, second, other) = (random_phone(), random_phone(), random_phone());
         let (app, _state, _raw) = app_with(Some(farm_common::TestLogin {
-            phone: test_phone.clone(),
+            phone: format!("{test_phone}, {second}"),
             code: "111222".into(),
         }))
         .await;
-        for phone in [&test_phone, &other] {
+        for phone in [&test_phone, &second, &other] {
             let (status, body) = call(
                 &app,
                 "POST",
@@ -916,6 +916,15 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "still single use");
+        let (status, session) = call(
+            &app,
+            "POST",
+            "/v1/auth/verify",
+            None,
+            Some(verify(&second, "111222")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "every listed phone: {session}");
     }
 
     #[tokio::test]

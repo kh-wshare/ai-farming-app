@@ -264,16 +264,17 @@ pub struct AuthConfig {
     /// `OTP_DELIVERY`: `log` (default locally and in staging) or `disabled` (default in
     /// production, where `log` is refused).
     pub otp_delivery: OtpDelivery,
-    /// `OTP_TEST_PHONE` + `OTP_TEST_CODE`: one phone that always gets this code instead of a
-    /// random one, for trying sign-in without reading logs. Local only: refused unless
+    /// `OTP_TEST_PHONE` + `OTP_TEST_CODE`: phones (comma-separated) that always get this code
+    /// instead of a random one, for trying sign-in without reading logs. Local only: refused unless
     /// `APP_ENV=local`, because a fixed code is a way into that account.
     pub test_login: Option<TestLogin>,
 }
 
-/// A phone whose sign-in code is fixed (local development only).
+/// Phones whose sign-in code is fixed (local development only).
 #[derive(Clone)]
 pub struct TestLogin {
-    /// As written in the setting; farm-api checks it is a phone number in E.164.
+    /// As written in the setting, comma-separated; farm-api checks each is a phone number in
+    /// E.164.
     pub phone: String,
     pub code: String,
 }
