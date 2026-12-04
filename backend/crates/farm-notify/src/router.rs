@@ -4,7 +4,10 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use farm_common::{NotifyConfig, Store, db::Contact, db::clip};
+use farm_common::{
+    NotifyConfig, Store,
+    db::{Contact, SentNotification, clip},
+};
 use tokio::sync::Semaphore;
 
 use crate::{
@@ -185,11 +188,16 @@ impl Router {
         }
         me.store
             .record_notification(
-                n.farmer_id,
+                &SentNotification {
+                    farmer_id: n.farmer_id,
+                    kind: n.kind.as_str(),
+                    field_id: n.field_id,
+                    severity: n.severity.as_str(),
+                    title: &n.title,
+                    body: &n.body,
+                    channels: &channels.join(","),
+                },
                 now,
-                &channels.join(","),
-                n.severity.as_str(),
-                &n.title,
             )
             .await?;
         Ok(Delivery::Sent(channels))

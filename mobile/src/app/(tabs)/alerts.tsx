@@ -2,8 +2,9 @@
 // FR-12, FR-17).
 //
 // New advice and answers waiting to sync come from the feed and its outbox (lib/feed.tsx).
-// Weather, device and watering alerts are sent by farm-notify, which has no route to list them
-// yet, so those are sample data.
+// Other notifications, such as a valve that did not answer, come from GET /v1/alerts
+// (lib/use-alerts.ts). Demo sign-in, which has no server, shows the sample alerts and the
+// severe weather card instead; the server sends no weather alerts yet (UC-4).
 import { Ionicons } from "@expo/vector-icons";
 import { useRouter } from "expo-router";
 import { Card, Separator, Typography, useThemeColor } from "heroui-native";
@@ -14,7 +15,8 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { ChoicePill } from "@/components/choice-pill";
 import { IconTile, type IoniconName, type Tone } from "@/components/icon-tile";
 import { OfflineBanner } from "@/components/offline-banner";
-import type { FeedbackAction } from "@/lib/api";
+import { alertCategory } from "@/lib/alerts";
+import { DEMO_AUTH, type FeedbackAction } from "@/lib/api";
 import { useFeed } from "@/lib/feed";
 import { clockTime, dayTime, type MessageKey, useI18n } from "@/lib/i18n";
 import { adviceHref } from "@/lib/routes";
@@ -26,6 +28,8 @@ import {
   sampleSevereWeather,
   type SevereWeather,
 } from "@/lib/sample-data";
+import { useAlerts } from "@/lib/use-alerts";
+import { useFields } from "@/lib/use-fields";
 
 type Filter = "all" | AlertCategory;
 
@@ -55,12 +59,16 @@ export default function AlertsTab(): JSX.Element {
   const feed = useFeed();
   const [filter, setFilter] = useState<Filter>("all");
   const [refreshing, setRefreshing] = useState(false);
-  const [severe] = useState(() => sampleSevereWeather());
-  const [samples] = useState(() => sampleAlerts());
+  const [severe] = useState(() => (DEMO_AUTH ? sampleSevereWeather() : null));
+  const [samples] = useState(() => (DEMO_AUTH ? sampleAlerts() : []));
+  const { alerts, refresh: refreshAlerts } = useAlerts();
+  const { fields } = useFields();
+  const fieldName = (id: string | undefined): string =>
+    (id && (fields?.find((f) => f.field_id === id) ?? sampleField(id))?.name) || "";
 
   async function refresh(): Promise<void> {
     setRefreshing(true);
-    await feed.refresh();
+    await Promise.all([feed.refresh(), refreshAlerts()]);
     setRefreshing(false);
   }
 
@@ -88,10 +96,27 @@ export default function AlertsTab(): JSX.Element {
       tone: "default",
       title: t("alerts.waiting", {
         action: t(ACTION_LABEL[q.action]),
-        field: sampleField(q.field_id)?.name ?? "",
+        field: fieldName(q.field_id),
       }),
       detail: t("alerts.savedOnPhone", { time: clockTime(q.queued_at, locale) }),
     })),
+    ...alerts.flatMap<Row>((a) => {
+      const category = alertCategory(a);
+      if (!category) return [];
+      const severe = a.severity === "severe";
+      return [
+        {
+          id: `alert-${a.alert_id}`,
+          category,
+          icon: severe ? "warning-outline" : "notifications-outline",
+          tone: severe ? "danger" : "default",
+          title: a.title,
+          detail: [a.body, fieldName(a.field_id), dayTime(a.sent_at, i18n, { midSentence: true })]
+            .filter(Boolean)
+            .join(" · "),
+        },
+      ];
+    }),
     ...samples.map<Row>((a) => ({
       id: a.id,
       category: a.category,
@@ -103,7 +128,7 @@ export default function AlertsTab(): JSX.Element {
   ];
 
   const shown = rows.filter((r) => filter === "all" || r.category === filter);
-  const showSevere = filter === "all" || filter === "weather";
+  const showSevere = severe !== null && (filter === "all" || filter === "weather");
 
   return (
     <SafeAreaView className="flex-1 bg-background" edges={["top"]}>

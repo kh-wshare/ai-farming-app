@@ -26,7 +26,7 @@ use std::{
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use farm_common::{Config, Store, db::CommandEnd};
-use farm_notify::{Notification, Notifier, Severity};
+use farm_notify::{Kind, Notification, Notifier, Severity};
 use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS};
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -420,6 +420,8 @@ impl Valves {
         self.notifier
             .send(Notification {
                 farmer_id,
+                kind: Kind::Valve,
+                field_id: Some(cmd.field_id),
                 title: title.to_owned(),
                 body: body.to_owned(),
                 severity: Severity::Severe,
@@ -509,6 +511,8 @@ mod tests {
     impl Notifier for Recorder {
         fn send(&self, n: Notification) -> farm_notify::BoxFuture<'_, Result<()>> {
             assert_eq!(n.severity, Severity::Severe, "valve alerts are severe");
+            assert_eq!(n.kind, Kind::Valve);
+            assert!(n.field_id.is_some(), "names the field");
             lock(&self.0).push(n.title);
             Box::pin(async { Ok(()) })
         }

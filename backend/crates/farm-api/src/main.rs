@@ -4,6 +4,7 @@
 //! farmer feed and feedback on its advice (FR-10), and push-token registration (FR-12). Every route except health and sign-in needs an access token. The remaining routes land in Phase 1–3; see
 //! the Trello board.
 
+mod alerts;
 mod auth;
 mod decisions;
 mod error;
@@ -84,6 +85,7 @@ fn router(state: AppState) -> Router {
         .route("/v1/fields/{field_id}/state", get(field_state))
         .route("/v1/fields/{field_id}/weather", get(weather::field_weather))
         .route("/v1/feed", get(feed))
+        .route("/v1/alerts", get(alerts::list))
         .route("/v1/decisions/{decision_id}", get(decisions::detail))
         .route(
             "/v1/decisions/{decision_id}/feedback",
@@ -292,6 +294,49 @@ mod tests {
             .await
             .expect("put code");
         assert!(stored, "code stored");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ScyllaDB with the schema applied: run `make it`"]
+    async fn lists_the_callers_own_alerts() {
+        let (app, state, _raw) = app().await;
+        let (farmer_id, field_id) = (Uuid::new_v4(), Uuid::new_v4());
+        state
+            .store
+            .record_notification(
+                &farm_common::db::SentNotification {
+                    farmer_id,
+                    kind: "valve",
+                    field_id: Some(field_id),
+                    severity: "severe",
+                    title: "Valve did not answer",
+                    body: "Open it by hand",
+                    channels: "push,sms",
+                },
+                Utc::now(),
+            )
+            .await
+            .expect("record");
+
+        let farmer = token(&state, farmer_id, Role::Farmer);
+        let (status, body) = call(&app, "GET", "/v1/alerts", Some(&farmer), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let items = body["items"].as_array().expect("items");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["kind"], "valve");
+        assert_eq!(items[0]["severity"], "severe");
+        assert_eq!(items[0]["field_id"], field_id.to_string());
+        assert_eq!(items[0]["channels"], json!(["push", "sms"]));
+
+        let stranger = token(&state, Uuid::new_v4(), Role::Farmer);
+        let (status, body) = call(&app, "GET", "/v1/alerts", Some(&stranger), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["items"], json!([]), "only the caller's own");
+        let agronomist = token(&state, Uuid::new_v4(), Role::Agronomist);
+        let (status, _) = call(&app, "GET", "/v1/alerts", Some(&agronomist), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = call(&app, "GET", "/v1/alerts", None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

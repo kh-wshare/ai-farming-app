@@ -38,9 +38,30 @@ impl Severity {
     }
 }
 
+/// What a notification is about: the app's Alerts list groups by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// A decision for one of the farmer's fields; it is in their feed too.
+    Advice,
+    /// A valve that did not answer a command.
+    Valve,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Advice => "advice",
+            Self::Valve => "valve",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Notification {
     pub farmer_id: Uuid,
+    pub kind: Kind,
+    /// The field it is about.
+    pub field_id: Option<Uuid>,
     pub title: String,
     pub body: String,
     pub severity: Severity,
@@ -60,6 +81,7 @@ impl Notifier for LogNotifier {
         Box::pin(async move {
             tracing::info!(
                 farmer_id = %n.farmer_id,
+                kind = n.kind.as_str(),
                 title = n.title,
                 body = n.body,
                 severity = n.severity.as_str(),
