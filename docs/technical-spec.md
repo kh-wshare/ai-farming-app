@@ -207,6 +207,14 @@ When the guard allows automation, the loop records the decision and then sends a
 - `failed` or `expired`: recorded, and the farmer is alerted. Partial deliveries still count towards the cap.
 - Every engine worker subscribes to all acks (`farm/+/device/+/ack`) and handles only the commands it sent; an ack from a device other than the one commanded is ignored. Pending commands live in the worker's memory, so a restart mid-command leaves its row `sent`.
 
+### 3.8 Outbreak regions (FR-15)
+
+Pest and disease outbreaks are shared by **region**: the whole-degree square a field's weather cell is in (`farm_common::grid::region_of`, e.g. `11:104` for cell `115:1049`; about 110 km across). The region is computed from the cell, so nothing new is stored per field; `field_state.region_id` is not used.
+
+- **Writing.** An agronomist records an outbreak they confirmed on a field they advise (`POST /v1/fields/{field_id}/outbreaks`): `outbreaks_by_region` keyed by region and ISO week (`2026-W49`), with the field's cell, `source = agronomist`, confidence 1 and who reported it (V013). Leaf-photo detection (UC-2) will write the same rows with `source = photo` and the model's confidence.
+- **The map.** `GET /v1/outbreaks?weeks=4` reads, for each region the agronomist's fields are in, the last 1–12 weeks (one partition per region and week, Q10). Reports on farms the agronomist advises come with the field, farm and note, at the field's middle. Others are placed at the middle of their 0.1° cell (about 11 km) with no field, farm or note, so the map does not show where another farmer's field is.
+- **Not yet.** The decision loop does not read outbreaks yet (raising nearby fields' risk is part of the pest loop, UC-2), and a field near a region's edge does not see the region next to it.
+
 ## 4. Data model (CQL)
 
 The tables below are applied by `farm-migrate` from `schema/V###__name.cql` (see `schema/README.md`). Migration files name tables without a keyspace; they are applied inside `SCYLLA_KEYSPACE`. Each applied file is recorded in `schema_migrations` with its checksum, and every service refuses to start if a migration is missing.
@@ -346,6 +354,10 @@ CREATE TABLE farm.outbreaks_by_region (
   field_id    uuid,
   pest        text,
   confidence  float,
+  grid_cell   text,                            -- the field's 0.1° cell (V013)
+  source      text,                            -- 'agronomist' | 'photo'
+  reported_by uuid,
+  note        text,                            -- shown only to the farm's agronomists
   PRIMARY KEY ((region_id, week), reported_at)
 ) WITH CLUSTERING ORDER BY (reported_at DESC)
   AND default_time_to_live = 7776000;
@@ -393,7 +405,7 @@ CREATE TABLE farm.decision_overrides (field_id uuid, decision_id timeuuid, agron
 | Q7 | Loop | `INSERT INTO decision_log (...)` | field_id, month | LOCAL_QUORUM | < 3 ms |
 | Q8 | Loop | `UPDATE field_counters SET evaluations = evaluations + 1 ... WHERE field_id=? AND day=?` | field_id, day | LOCAL_QUORUM | < 3 ms |
 | Q9 | Loop | `INSERT INTO feed_by_farmer (...)` | farmer_id | LOCAL_QUORUM | < 3 ms |
-| Q10 | Loop (pest) | `SELECT * FROM outbreaks_by_region WHERE region_id=? AND week=?` | region_id, week | LOCAL_ONE | < 5 ms |
+| Q10 | API (map), loop (pest) | `SELECT ... FROM outbreaks_by_region WHERE region_id=? AND week=? LIMIT 200`, per region and week (§3.8); written by `INSERT INTO outbreaks_by_region (...)` at LOCAL_QUORUM | region_id, week | LOCAL_ONE | < 5 ms |
 | Q11 | API | `SELECT * FROM feed_by_farmer WHERE farmer_id=? LIMIT 20` (paged) | farmer_id | LOCAL_ONE | < 5 ms |
 | Q12 | API | `UPDATE decision_log USING TTL ? SET feedback=?, ... WHERE field_id=? AND month=? AND decision_id=?`, `UPDATE feed_by_farmer USING TTL ? SET status=? WHERE farmer_id=? AND created_at=?`, and the field's hold in `field_state`. The TTL is what the row has left, so the answer does not outlive it | field_id, month / farmer_id / field_id | LOCAL_QUORUM | < 3 ms |
 | Q17 | API | `SELECT field_id, decision_id, title, reason, status FROM feed_by_farmer WHERE farmer_id=? AND created_at=?`, then `SELECT ... FROM decision_log WHERE field_id=? AND month=? AND decision_id=?` and Q4 for the field's soil sensors and manual readings (decision detail) | farmer_id / field_id, month / device_id, day | LOCAL_ONE | < 5 ms |
@@ -447,8 +459,10 @@ Driver settings: token-aware + shard-aware load balancing, prepared statements c
 | GET | `/v1/decisions/{decision_id}` | A decision from the caller's feed: action, litres, reason, the safety checks it passed (the guard runs them in a fixed order and stores the one that stopped it), rain and water used, the field's target band and hourly soil moisture for the 24 h before it | farmer, manager |
 | GET | `/v1/fields/{field_id}/decisions?limit=` | A field's decisions from this month and the last, newest first (limit ≤ 50) | farmer, manager, agronomist |
 | POST | `/v1/decisions/{decision_id}/feedback` | `{"action": "accept" \| "reject" \| "snooze", "note": "..."}` | farmer, manager |
-| GET | `/v1/advised-farms` | The farms the agronomist advises, by name, with their fields (name, crop) | agronomist |
+| GET | `/v1/advised-farms` | The farms the agronomist advises, by name, with their fields (name, crop, location: the middle of the boundary) | agronomist |
 | GET | `/v1/review-queue?limit=50` | Decisions waiting for review on those farms, newest first (limit 1–100): why (`low_confidence` \| `farmer_reported`), the farmer's note, title, reason, confidence, farm, field and crop | agronomist |
+| GET | `/v1/outbreaks?weeks=4` | Outbreaks in the regions of the agronomist's fields, last 1–12 weeks, newest first (§3.8): pest, confidence, source, week, location; field, farm and note only on farms they advise. Also the regions read | agronomist |
+| POST | `/v1/fields/{field_id}/outbreaks` | `{"pest": "...", "note": "..."}` (pest ≤ 80, note ≤ 500): an outbreak the agronomist confirmed on a field they advise. 422 `no_location` for a field without a boundary | agronomist |
 | POST | `/v1/decisions/{decision_id}/override` | `{"field_id": "...", "action": "approve" \| "change", "advice": "...", "note": "..."}`. `change` needs `advice` (≤ 300) and replaces the farmer's feed item; `note` ≤ 500. 404 when the agronomist does not advise the field or the decision is not in its log | agronomist |
 | POST | `/v1/fields/{field_id}/photos` | Leaf photo → 202 + job id; result via push and `/v1/jobs/{id}` | farmer |
 | POST | `/v1/assistant/messages` | Q&A, streamed as Server-Sent Events | farmer, manager |
