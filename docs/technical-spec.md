@@ -447,6 +447,13 @@ Conventions: JSON, `snake_case`, ISO 8601 UTC timestamps, cursor pagination, `Id
 | Pest/disease | Image classifier (e.g. MobileNet/EfficientNet) | GPU or CPU service | Leaf photo (≤ 1 MP) | Top-3 labels + confidence | 3 s |
 | Explanations + Q&A | LLM | External service | Decision + field context (retrieved from ScyllaDB) | Plain-language text | First token 1.5 s |
 
+- **Irrigation v1 is rules (`irrigation-rules@1.0.0`, `farm-models`)** until pilot data exists to train the ONNX model; it stays as the fallback afterwards.
+  - **Stage:** from the planting date and the crop's calendar (rice, maize, chili, vegetables, cassava; other crops get one "growing" stage). Without a planting date, the stored stage label is used.
+  - **Target band and root depth:** per crop and stage, for a loam (`agronomy.rs`). Soil type scales the band: sand ×0.7, sandy loam ×0.85, silt ×1.05, clay loam ×1.1, clay ×1.2. A field's `moisture_low` / `moisture_high` thresholds override the table.
+  - **Decision:** wait when moisture is at or above the low end of the band, when ≥ 10 mm of rain is forecast in 12 h, or when the effective rain in the next 24 h (80% of the forecast) refills the root zone. Otherwise water.
+  - **Amount:** refill to the top of the band over the root zone, minus effective rain, at 80% application efficiency. For example, rice at tillering at 18% on 2 ha needs (35 − 18)% × 200 mm = 34 mm, which is 42.5 mm applied, or 850,000 L.
+  - **Confidence:** 0.75 base; +0.1 when ≥ 3 readings all fall; −0.15 on a single reading; +0.05 with ≥ 24 h of forecast; +0.05 when ≥ 5 points under the band; clamped to 0.5–0.95.
+  - **Decision log:** each decision's inputs record the stage and band used (`stage`, `target_low`, `target_high`), and the advice detail route shows that band.
 - Models are trained offline; artifacts are versioned (`irrigation@1.3.0`) and loaded at engine start. `model_version` is stored with every decision.
 - Rollout: canary on 5% of fields per region (FR-18), compare acceptance rate and water use against the previous version for 7 days.
 - The LLM never issues device commands or changes decisions; it only explains them and answers questions. Its context is limited to the asking farmer's own fields.
