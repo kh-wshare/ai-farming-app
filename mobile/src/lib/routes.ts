@@ -14,7 +14,10 @@ export function fieldHref(fieldId: string) {
   return { pathname: "/fields/[id]", params: { id: fieldId } } as const;
 }
 
-export const NEW_FIELD_HREF = "/fields/new" as const;
+/** Add a field, on `farmId` when the farmer has picked one. */
+export function newFieldHref(farmId: string | null) {
+  return { pathname: "/fields/new", params: farmId ? { farmId } : {} } as const;
+}
 
 /** Pair a device with a field by its QR code. */
 export function pairHref(fieldId: string) {

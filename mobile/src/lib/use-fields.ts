@@ -1,7 +1,7 @@
 import { useFocusEffect } from "expo-router";
 import { useCallback, useEffect, useState } from "react";
 
-import { api, DEMO_AUTH } from "./api";
+import { api, DEMO_AUTH, type Farm } from "./api";
 import { useAuth } from "./auth";
 import { toFieldSummary } from "./field-setup";
 import { offline } from "./offline";
@@ -10,6 +10,8 @@ import { type FieldSummary, SAMPLE_FIELDS, sampleField } from "./sample-data";
 export type FieldsView = {
   /** Null while the first load runs. */
   fields: FieldSummary[] | null;
+  /** The farmer's farms; empty under demo sign-in. */
+  farms: Farm[];
   /** When `fields` was saved, if it is this phone's copy rather than live (FR-17). */
   savedAt: string | null;
   /** The server couldn't be reached and nothing was saved. */
@@ -24,12 +26,17 @@ export type FieldsView = {
 export function useFields(): FieldsView {
   const { session } = useAuth();
   const farmerId = session?.user.user_id;
-  const [view, setView] = useState<FieldsView>({ fields: null, savedAt: null, failed: false });
+  const [view, setView] = useState<FieldsView>({
+    fields: null,
+    farms: [],
+    savedAt: null,
+    failed: false,
+  });
 
   useFocusEffect(
     useCallback(() => {
       if (DEMO_AUTH) {
-        setView({ fields: SAMPLE_FIELDS, savedAt: null, failed: false });
+        setView({ fields: SAMPLE_FIELDS, farms: [], savedAt: null, failed: false });
         return;
       }
       if (!farmerId) return;
@@ -39,15 +46,20 @@ export function useFields(): FieldsView {
           const { items: farms } = await api.farms();
           const lists = await Promise.all(farms.map((f) => api.fields(f.farm_id)));
           const fields = lists.flatMap((l) => l.items.map(toFieldSummary));
-          if (current) setView({ fields, savedAt: null, failed: false });
-          await offline.saveFieldList(farmerId, fields);
+          if (current) setView({ fields, farms, savedAt: null, failed: false });
+          await offline.saveFieldList(farmerId, fields, farms);
         } catch {
           const saved = await offline.savedFieldList(farmerId);
           if (!current) return;
           setView(
             saved
-              ? { fields: saved.fields, savedAt: saved.saved_at, failed: false }
-              : { fields: [], savedAt: null, failed: true }
+              ? {
+                  fields: saved.fields,
+                  farms: saved.farms ?? [],
+                  savedAt: saved.saved_at,
+                  failed: false,
+                }
+              : { fields: [], farms: [], savedAt: null, failed: true }
           );
         }
       })();
@@ -84,4 +96,35 @@ export function useFieldSummary(fieldId: string | undefined): FieldSummary | nul
   }, [fieldId, farmerId]);
 
   return found && found.id === fieldId ? found.field : undefined;
+}
+
+/**
+ * The farm picked on the Fields tab, remembered on the phone; null for all farms. A saved farm
+ * that is no longer in `farms` counts as all farms.
+ */
+export function useSelectedFarm(farms: Farm[]): [string | null, (farmId: string | null) => void] {
+  const { session } = useAuth();
+  const farmerId = session?.user.user_id;
+  const [picked, setPicked] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!farmerId) return;
+    let current = true;
+    void offline.selectedFarm(farmerId).then((id) => {
+      if (current) setPicked(id);
+    });
+    return () => {
+      current = false;
+    };
+  }, [farmerId]);
+
+  const select = useCallback(
+    (farmId: string | null) => {
+      setPicked(farmId);
+      if (farmerId) void offline.selectFarm(farmerId, farmId);
+    },
+    [farmerId]
+  );
+
+  return [farms.some((f) => f.farm_id === picked) ? picked : null, select];
 }

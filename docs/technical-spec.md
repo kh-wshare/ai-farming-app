@@ -575,7 +575,7 @@ Sensor data per day = rows/s × 86,400 × 100 B
 ## 10. Security
 
 - TLS 1.3 for all external traffic; mTLS or per-device keys for MQTT; encrypted node-to-node and client-to-node traffic in ScyllaDB.
-- JWT access tokens (15 min) + rotating refresh tokens; RBAC checked in an `axum` middleware for every route.
+- JWT access tokens (15 min) + rotating refresh tokens; RBAC checked in an `axum` middleware for every route. A refresh token works once, so the app sends one refresh at a time: requests that get a 401 together wait for it and are then retried with the new access token.
 - Tenant isolation: every query is scoped by IDs derived from the token, never from request bodies alone.
 - Secrets in a secret manager (no secrets in config files or images).
 - `cargo audit` and `cargo deny` in CI; container image scanning.

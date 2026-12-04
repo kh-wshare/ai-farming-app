@@ -1,4 +1,6 @@
 // Thin client for farm-api (tech spec §6.2).
+import type { SessionRefresher } from "./session-refresh";
+
 // Set EXPO_PUBLIC_API_URL to your machine's LAN address so a phone on the same Wi-Fi can reach it.
 
 /** What a feed item asks for: water now, watered automatically, or no watering needed. */
@@ -174,10 +176,16 @@ export const DEMO_AUTH = __DEV__ && process.env.EXPO_PUBLIC_DEMO_AUTH === "1";
 export const DEMO_CODE = "123456";
 
 let accessToken: string | null = null;
+let refresher: SessionRefresher<Session> | null = null;
 
 /** Called by the auth provider whenever the session changes. */
 export function setAccessToken(token: string | null): void {
   accessToken = token;
+}
+
+/** Set once by the auth provider: renews the access token when a request gets a 401. */
+export function setSessionRefresher(r: SessionRefresher<Session> | null): void {
+  refresher = r;
 }
 
 /** A fresh Idempotency-Key. Keep it with a queued action so every retry sends the same one. */
@@ -190,23 +198,53 @@ export function isNetworkError(error: unknown): boolean {
   return error instanceof TypeError;
 }
 
-async function request<T>(
-  method: "GET" | "POST" | "PATCH" | "DELETE",
+/** A 4xx that the same request would get again (not a timeout or rate limit). */
+export function isRefusal(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    error.status !== 408 &&
+    error.status !== 429
+  );
+}
+
+type Method = "GET" | "POST" | "PATCH" | "DELETE";
+
+function send(
+  method: Method,
   path: string,
-  body?: unknown,
-  idempotencyKey?: string
-): Promise<T> {
+  body: unknown,
+  idempotencyKey: string | undefined,
+  token: string | null
+): Promise<Response> {
   const headers: Record<string, string> = { Accept: "application/json" };
   if (body !== undefined) headers["Content-Type"] = "application/json";
-  if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
-  // API convention: every POST carries an Idempotency-Key, so the server can drop duplicates.
-  if (method === "POST") headers["Idempotency-Key"] = idempotencyKey ?? newIdempotencyKey();
-
-  const res = await fetch(`${BASE}${path}`, {
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (idempotencyKey) headers["Idempotency-Key"] = idempotencyKey;
+  return fetch(`${BASE}${path}`, {
     method,
     headers,
     body: body === undefined ? undefined : JSON.stringify(body),
   });
+}
+
+async function request<T>(
+  method: Method,
+  path: string,
+  body?: unknown,
+  idempotencyKey?: string
+): Promise<T> {
+  // API convention: every POST carries an Idempotency-Key, so the server can drop duplicates.
+  // The retry after a refresh sends the same key.
+  const key = method === "POST" ? (idempotencyKey ?? newIdempotencyKey()) : undefined;
+  const token = accessToken;
+  let res = await send(method, path, body, key, token);
+  // The access token lasts 15 minutes: renew it and try once more.
+  if (res.status === 401 && refresher && !path.startsWith("/v1/auth/")) {
+    const fresh = await refresher.renew(token);
+    if (fresh) res = await send(method, path, body, key, fresh);
+  }
   if (!res.ok) {
     const err = await res.json().catch(() => null);
     throw new ApiError(
@@ -243,6 +281,19 @@ export const api = {
       };
     }
     return request("POST", "/v1/auth/verify", { phone, code });
+  },
+
+  /**
+   * New tokens for a refresh token, which is then used up. Null when farm-api refuses it
+   * (expired after 30 days, already used, or the account is gone).
+   */
+  async refresh(refreshToken: string): Promise<Session | null> {
+    try {
+      return await request<Session>("POST", "/v1/auth/refresh", { refresh_token: refreshToken });
+    } catch (e) {
+      if (isRefusal(e)) return null;
+      throw e;
+    }
   },
 
   feed: (farmerId: string, limit = 20) =>

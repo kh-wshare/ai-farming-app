@@ -22,6 +22,7 @@ const en = {
   "lang.label": "Language",
 
   "signIn.tagline": "Timely advice for every field, from your own farm data.",
+  "signIn.expired": "You were signed out after a long time away. Please sign in again.",
   "signIn.phone": "Phone number",
   "signIn.phonePlaceholder": "Phone number",
   "signIn.phoneInvalid": "Enter your phone number, without the country code.",
@@ -197,6 +198,8 @@ const en = {
   "field.noDecisions": "No decisions for this field yet.",
 
   "setup.addField": "Add field",
+  "setup.farm": "Farm",
+  "setup.allFarms": "All farms",
   "setup.noFields": "No fields yet. Add your first field to get advice for it.",
   "setup.listFailed": "Your fields can't be loaded right now. Try again when you are online.",
   "setup.newField": "New field",
@@ -325,6 +328,7 @@ const km: Messages = {
   "lang.label": "ភាសា",
 
   "signIn.tagline": "ដំបូន្មានទាន់ពេលសម្រាប់គ្រប់ស្រែចម្ការ ពីទិន្នន័យកសិដ្ឋានរបស់អ្នកផ្ទាល់។",
+  "signIn.expired": "អ្នកត្រូវបានចាកចេញ ដោយសារមិនបានប្រើយូរ។ សូមចូលម្តងទៀត។",
   "signIn.phone": "លេខទូរស័ព្ទ",
   "signIn.phonePlaceholder": "លេខទូរស័ព្ទ",
   "signIn.phoneInvalid": "សូមបញ្ចូលលេខទូរស័ព្ទរបស់អ្នក ដោយមិនបាច់ដាក់លេខកូដប្រទេស។",
@@ -498,6 +502,8 @@ const km: Messages = {
   "field.noDecisions": "មិនទាន់មានការសម្រេចចិត្តសម្រាប់ស្រែនេះទេ។",
 
   "setup.addField": "បន្ថែមស្រែ",
+  "setup.farm": "កសិដ្ឋាន",
+  "setup.allFarms": "កសិដ្ឋានទាំងអស់",
   "setup.noFields": "មិនទាន់មានស្រែនៅឡើយទេ។ បន្ថែមស្រែដំបូងរបស់អ្នក ដើម្បីទទួលបានដំបូន្មាន។",
   "setup.listFailed": "មិនអាចផ្ទុកស្រែរបស់អ្នកបានទេពេលនេះ។ សូមព្យាយាមម្តងទៀតនៅពេលមានអ៊ីនធឺណិត។",
   "setup.newField": "ស្រែថ្មី",

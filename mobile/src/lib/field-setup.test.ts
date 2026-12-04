@@ -75,6 +75,7 @@ test("plantingDate accepts real dates up to today, back two years", () => {
 test("toFieldSummary labels crop and stage, and keeps a missing reading missing", () => {
   const field = {
     field_id: "f1",
+    farm_id: "farm1",
     name: "River plot",
     crop: "rice",
     stage: "early_tillering",
@@ -84,6 +85,7 @@ test("toFieldSummary labels crop and stage, and keeps a missing reading missing"
   } as unknown as Field;
   assert.deepEqual(toFieldSummary(field), {
     field_id: "f1",
+    farm_id: "farm1",
     name: "River plot",
     crop: "Rice",
     stage: "Early tillering",

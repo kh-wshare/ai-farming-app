@@ -111,6 +111,7 @@ export function label(text: string): string {
 export function toFieldSummary(field: Field): FieldSummary {
   return {
     field_id: field.field_id,
+    farm_id: field.farm_id,
     name: field.name,
     crop: label(field.crop),
     stage: label(field.stage),
