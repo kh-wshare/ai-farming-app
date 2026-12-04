@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 farm-common.workspace = true
+farm-notify.workspace = true
 anyhow.workspace = true
 tokio.workspace = true
 futures.workspace = true

@@ -17,7 +17,7 @@ use farm_common::{
     model::{FieldState, ForecastHour, Proposal, WakeReason},
 };
 use farm_models::{Decide, DecisionInput};
-use farm_notify::Notifier;
+use farm_notify::{Notification, Notifier, Severity};
 use tokio::sync::{Semaphore, mpsc};
 use uuid::Uuid;
 
@@ -311,7 +311,14 @@ async fn iterate(field_id: Uuid, reason: WakeReason, memory: &mut Memory, ctx: &
     }
 
     if let Some(farmer_id) = state.farmer_id {
-        ctx.notifier.send(farmer_id, &title, &reason_text).await?;
+        ctx.notifier
+            .send(Notification {
+                farmer_id,
+                title,
+                body: reason_text,
+                severity: Severity::Normal,
+            })
+            .await?;
     }
     tracing::info!(%field_id, %decision_id, kind = proposal.kind(), verdict = verdict.label(), "decision recorded");
     Ok(())

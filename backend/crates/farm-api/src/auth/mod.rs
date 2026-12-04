@@ -13,7 +13,7 @@ pub mod routes;
 pub mod store;
 pub mod token;
 
-use std::{fmt, str::FromStr, time::Duration};
+use std::{fmt, str::FromStr, sync::Arc, time::Duration};
 
 use anyhow::Result;
 use axum::{
@@ -23,6 +23,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use farm_common::{AuthConfig, OtpDelivery, Store, model::FieldState};
+use farm_notify::SmsSender;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -35,12 +36,19 @@ pub struct Auth {
     pub codes: otp::CodeHasher,
     pub store: store::AuthStore,
     pub delivery: OtpDelivery,
+    /// The SMS gateway, for `OTP_DELIVERY=sms`.
+    pub sms: Arc<dyn SmsSender>,
     /// Local only: `(phone in E.164, code)` that always gets this code (`OTP_TEST_PHONE`).
     pub test_login: Option<(String, String)>,
 }
 
 impl Auth {
-    pub async fn new(cfg: &AuthConfig, db: &Store, timeout: Duration) -> Result<Self> {
+    pub async fn new(
+        cfg: &AuthConfig,
+        sms: Arc<dyn SmsSender>,
+        db: &Store,
+        timeout: Duration,
+    ) -> Result<Self> {
         let secret: Vec<u8> = match &cfg.jwt_secret {
             Some(s) => s.expose().as_bytes().to_vec(),
             None => {
@@ -68,6 +76,7 @@ impl Auth {
             codes: otp::CodeHasher::new(&secret),
             store: store::AuthStore::prepare(db.session().clone(), timeout).await?,
             delivery: cfg.otp_delivery,
+            sms,
             test_login,
         })
     }

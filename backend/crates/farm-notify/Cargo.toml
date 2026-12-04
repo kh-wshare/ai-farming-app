@@ -7,9 +7,23 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+farm-common.workspace = true
 anyhow.workspace = true
 uuid.workspace = true
 tracing.workspace = true
+chrono.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+metrics.workspace = true
+# RS256 for the FCM service-account token. Already in the tree (jsonwebtoken, rustls); used
+# directly because the workspace's jsonwebtoken is built without PEM support.
+ring = "0.17"
+base64 = "0.22"
+
+[dev-dependencies]
+axum.workspace = true
 
 [lints]
 workspace = true

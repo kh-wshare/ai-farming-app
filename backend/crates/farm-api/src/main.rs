@@ -1,13 +1,14 @@
 //! farm-api: REST + JSON for the mobile app and the agronomist dashboard (tech spec §6.2).
 //!
 //! Routes: health, sign-in (FR-01), farms, fields and devices (FR-02, FR-03), field state, the
-//! farmer feed and feedback on its advice (FR-10). Every route except health and sign-in needs an access token. The remaining routes land in Phase 1–3; see
+//! farmer feed and feedback on its advice (FR-10), and push-token registration (FR-12). Every route except health and sign-in needs an access token. The remaining routes land in Phase 1–3; see
 //! the Trello board.
 
 mod auth;
 mod decisions;
 mod error;
 mod farms;
+mod push_tokens;
 
 use std::{net::SocketAddr, sync::Arc};
 
@@ -17,9 +18,9 @@ use axum::{
     extract::{Path, Query, State},
     middleware,
     response::{IntoResponse, Response},
-    routing::{get, patch, post},
+    routing::{delete, get, patch, post},
 };
-use farm_common::{AuthConfig, Config, Store, Uses, telemetry};
+use farm_common::{AuthConfig, Config, OtpDelivery, SmsConfig, Store, Uses, telemetry};
 use serde::Deserialize;
 use tower_http::{compression::CompressionLayer, cors::CorsLayer, trace::TraceLayer};
 use uuid::Uuid;
@@ -43,7 +44,12 @@ async fn main() -> Result<()> {
     let auth_cfg = AuthConfig::from_env()?;
     telemetry::init("farm-api", cfg.metrics_addr)?;
     let store = Store::connect(&cfg).await?;
-    let auth = Auth::new(&auth_cfg, &store, cfg.db_timeout).await?;
+    // Read the SMS settings only when codes go by SMS: elsewhere farm-api does not need them.
+    let sms = match auth_cfg.otp_delivery {
+        OtpDelivery::Sms => farm_notify::sms_sender(&SmsConfig::from_env()?)?,
+        _ => Arc::new(farm_notify::LogSms),
+    };
+    let auth = Auth::new(&auth_cfg, sms, &store, cfg.db_timeout).await?;
     let farms = FarmStore::prepare(store.session().clone(), cfg.db_timeout).await?;
 
     let app = router(AppState {
@@ -71,6 +77,8 @@ fn router(state: AppState) -> Router {
             "/v1/decisions/{decision_id}/feedback",
             post(decisions::feedback),
         )
+        .route("/v1/push-tokens", post(push_tokens::register))
+        .route("/v1/push-tokens/{token}", delete(push_tokens::remove))
         .route(
             "/v1/farms",
             get(farms::routes::list_farms).post(farms::routes::create_farm),
@@ -122,13 +130,17 @@ fn default_limit() -> i32 {
 }
 
 /// The caller's own feed. A `farmer_id` in the query string (older app builds) is ignored.
+/// Fetching it counts as the app syncing: notifications go by SMS too after 6 hours without.
 async fn feed(
     State(app): State<AppState>,
     user: AuthUser,
     Query(q): Query<FeedQuery>,
 ) -> Result<Response, ApiError> {
     user.require(&[Role::Farmer, Role::Manager])?;
-    let items = app.store.feed(user.user_id, q.limit.clamp(1, 50)).await?;
+    let (items, ()) = tokio::try_join!(
+        app.store.feed(user.user_id, q.limit.clamp(1, 50)),
+        app.store.mark_synced(user.user_id, chrono::Utc::now()),
+    )?;
     Ok(Json(serde_json::json!({ "items": items })).into_response())
 }
 
@@ -167,9 +179,14 @@ mod tests {
             otp_delivery: OtpDelivery::Log,
             test_login,
         };
-        let auth = Auth::new(&auth_cfg, &store, cfg.db_timeout)
-            .await
-            .expect("auth");
+        let auth = Auth::new(
+            &auth_cfg,
+            Arc::new(farm_notify::LogSms),
+            &store,
+            cfg.db_timeout,
+        )
+        .await
+        .expect("auth");
         let farms = FarmStore::prepare(store.session().clone(), cfg.db_timeout)
             .await
             .expect("farm store");
@@ -605,6 +622,95 @@ mod tests {
             .expect("read")
             .expect("state");
         assert_eq!(fs.hold, None);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ScyllaDB with the schema applied: run `make it`"]
+    async fn registers_push_tokens_and_marks_feed_syncs() {
+        let (app, state, raw) = app().await;
+        let user_id = Uuid::new_v4();
+        raw.query_unpaged(
+            "INSERT INTO users (user_id, phone, role) VALUES (?, '+85512345678', 'farmer')",
+            (user_id,),
+        )
+        .await
+        .expect("insert user");
+        let farmer = token(&state, user_id, Role::Farmer);
+        let contact = || async {
+            state
+                .store
+                .contact(user_id)
+                .await
+                .expect("read")
+                .expect("contact")
+        };
+        assert_eq!(contact().await.last_sync_at, None);
+
+        let fcm = "dGVzdA:APA91bH_test-token";
+        let body = json!({ "token": fcm, "platform": "android" });
+        for _ in 0..2 {
+            let (status, _) = call(
+                &app,
+                "POST",
+                "/v1/push-tokens",
+                Some(&farmer),
+                Some(body.clone()),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::NO_CONTENT,
+                "registering again renews it"
+            );
+        }
+        assert_eq!(contact().await.push_tokens, [fcm]);
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/v1/push-tokens",
+            Some(&farmer),
+            Some(json!({ "token": "has space", "platform": "android" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/v1/push-tokens",
+            Some(&farmer),
+            Some(json!({ "token": fcm, "platform": "web" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/v1/push-tokens",
+            None,
+            Some(json!({ "token": fcm, "platform": "ios" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Fetching the feed is a sync.
+        let (status, _) = call(&app, "GET", "/v1/feed", Some(&farmer), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let synced = contact().await.last_sync_at.expect("synced");
+        assert!((Utc::now() - synced).num_seconds() < 10);
+
+        // Sign-out removes the token; removing it twice is fine.
+        for _ in 0..2 {
+            let (status, _) = call(
+                &app,
+                "DELETE",
+                &format!("/v1/push-tokens/{fcm}"),
+                Some(&farmer),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::NO_CONTENT);
+        }
+        assert!(contact().await.push_tokens.is_empty());
     }
 
     #[tokio::test]
