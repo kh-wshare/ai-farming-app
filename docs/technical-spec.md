@@ -167,6 +167,7 @@ Each iteration is an **evaluation**. When an evaluation produces a new recommend
 - push (FCM HTTP v1) to every phone the farmer registered;
 - SMS (Twilio) too when the alert is severe, the app has not fetched the feed for 6 hours (`users.last_sync_at`), there is no push token, or every push failed;
 - at most `NOTIFY_MAX_PER_HOUR` (6) normal notifications per farmer per hour, counted in `notifications_by_farmer` (30-day TTL). Over the limit a notification is dropped; the advice is still in the feed. Severe alerts (a valve that does not answer) are always sent;
+- a push token belongs to the last user who registered it (`push_token_owner`, V009): registering a token another user holds takes it from them, so a phone signed out with an expired session (which cannot remove its token) stops getting that user's notifications once someone else signs in on it;
 - FCM's "unregistered" answer deletes the token. Metrics: `notifications_total{channel}`, `notifications_dropped_total{reason}`, `notification_errors_total{channel}`.
 
 While a hold is on, the loop counts a proposal of that kind as an evaluation and does not record it, notify or command a valve, even on a Feedback wake. An answer to an older decision is stored but leaves the hold alone. A decision's `month` is taken from its timeuuid, so the API finds the decision's partition from the id alone.
@@ -418,7 +419,7 @@ Driver settings: token-aware + shard-aware load balancing, prepared statements c
 | GET | `/v1/fields/{field_id}/state` | Current state + last decision | farmer, manager, agronomist |
 | POST | `/v1/fields/{field_id}/readings` | Manual reading (no sensor) | farmer |
 | GET | `/v1/feed?cursor=` | Recommendations feed (paged, < 50 KB). Fetching it marks the app as synced | farmer, manager |
-| POST / DELETE | `/v1/push-tokens`, `/v1/push-tokens/{token}` | Register (or renew) / remove this phone's FCM token: at sign-in and every start / at sign-out | farmer, manager, agronomist |
+| POST / DELETE | `/v1/push-tokens`, `/v1/push-tokens/{token}` | Register (or renew) / remove this phone's FCM token: at sign-in and every start / at sign-out. Registering takes the token from any other user | farmer, manager, agronomist |
 | GET | `/v1/decisions/{decision_id}` | A decision from the caller's feed: action, litres, reason, the safety checks it passed (the guard runs them in a fixed order and stores the one that stopped it), rain and water used, the field's target band and hourly soil moisture for the 24 h before it | farmer, manager |
 | GET | `/v1/fields/{field_id}/decisions?limit=` | A field's decisions from this month and the last, newest first (limit ≤ 50) | farmer, manager, agronomist |
 | POST | `/v1/decisions/{decision_id}/feedback` | `{"action": "accept" \| "reject" \| "snooze", "note": "..."}` | farmer, manager |
