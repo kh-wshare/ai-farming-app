@@ -38,6 +38,8 @@ use crate::{
     AppState,
     auth::{AuthUser, Role},
     error::ApiError,
+    farms::geo,
+    outbreaks::LatLon,
 };
 
 /// Longest changed advice (the feed title is cut to 60 characters; the full text is kept in the
@@ -250,23 +252,25 @@ struct Override<'a> {
 
 #[derive(Serialize)]
 pub struct AdvisedField {
-    field_id: Uuid,
-    name: String,
-    crop: String,
+    pub field_id: Uuid,
+    pub name: String,
+    pub crop: String,
+    /// The middle of the field's boundary; `None` without one.
+    pub location: Option<LatLon>,
 }
 
 #[derive(Serialize)]
 pub struct AdvisedFarm {
-    farm_id: Uuid,
+    pub farm_id: Uuid,
     /// The owner's name for the farm; empty when the farm has no fields yet (the name is found
     /// through a field's owner).
-    name: String,
-    fields: Vec<AdvisedField>,
+    pub name: String,
+    pub fields: Vec<AdvisedField>,
 }
 
 /// The agronomist's farms with names and fields. The farm's name is under its owner
 /// (`farms_by_owner`), found through the owner of its first field.
-async fn advised_farms(app: &AppState, agronomist_id: Uuid) -> Result<Vec<AdvisedFarm>> {
+pub async fn advised_farms(app: &AppState, agronomist_id: Uuid) -> Result<Vec<AdvisedFarm>> {
     let ids = app.review.advised(agronomist_id).await?;
     let farms = ids.into_iter().map(|farm_id| async move {
         let fields = app.farms.fields(farm_id).await?;
@@ -288,6 +292,8 @@ async fn advised_farms(app: &AppState, agronomist_id: Uuid) -> Result<Vec<Advise
             fields: fields
                 .into_iter()
                 .map(|f| AdvisedField {
+                    location: (!f.boundary.is_empty())
+                        .then(|| LatLon::new(geo::centroid(&f.boundary))),
                     field_id: f.field_id,
                     name: f.name,
                     crop: f.crop,

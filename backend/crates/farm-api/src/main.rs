@@ -10,6 +10,7 @@ mod decisions;
 mod error;
 mod farms;
 mod http_metrics;
+mod outbreaks;
 mod push_tokens;
 mod review;
 mod weather;
@@ -41,6 +42,7 @@ pub struct AppState {
     pub auth: Arc<Auth>,
     pub farms: FarmStore,
     pub review: review::ReviewStore,
+    pub outbreaks: outbreaks::OutbreakStore,
     /// Wakes a field's loop after a manual reading. `None` in route tests.
     pub nats: Option<async_nats::Client>,
 }
@@ -62,6 +64,8 @@ async fn main() -> Result<()> {
     let auth = Auth::new(&auth_cfg, sms, &store, cfg.db_timeout).await?;
     let farms = FarmStore::prepare(store.session().clone(), cfg.db_timeout).await?;
     let review = review::ReviewStore::prepare(store.session().clone(), cfg.db_timeout).await?;
+    let outbreaks =
+        outbreaks::OutbreakStore::prepare(store.session().clone(), cfg.db_timeout).await?;
     let nats = farm_common::messaging::connect_nats(&cfg).await?;
 
     let app = router(AppState {
@@ -69,6 +73,7 @@ async fn main() -> Result<()> {
         auth: Arc::new(auth),
         farms,
         review,
+        outbreaks,
         nats: Some(nats),
     });
     let addr: SocketAddr = cfg.http_addr;
@@ -101,6 +106,8 @@ fn router(state: AppState) -> Router {
         )
         .route("/v1/advised-farms", get(review::list_farms))
         .route("/v1/review-queue", get(review::queue))
+        .route("/v1/outbreaks", get(outbreaks::list))
+        .route("/v1/fields/{field_id}/outbreaks", post(outbreaks::report))
         .route(
             "/v1/decisions/{decision_id}/override",
             post(review::override_decision),
@@ -226,11 +233,15 @@ mod tests {
         let review = review::ReviewStore::prepare(store.session().clone(), cfg.db_timeout)
             .await
             .expect("review store");
+        let outbreaks = outbreaks::OutbreakStore::prepare(store.session().clone(), cfg.db_timeout)
+            .await
+            .expect("outbreak store");
         let state = AppState {
             store,
             auth: Arc::new(auth),
             farms,
             review,
+            outbreaks,
             nats: None,
         };
         let raw = SessionBuilder::new()
@@ -1588,6 +1599,191 @@ mod tests {
         assert_eq!(body["items"][0]["decision_id"], decision_id.to_string());
         let (status, _) = call(&app, "GET", &history, Some(&stranger), None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ScyllaDB with the schema applied: run `make it`"]
+    async fn agronomists_report_outbreaks_and_see_them_on_the_map() {
+        let (app, state, raw) = app().await;
+        // A random whole-degree region, so runs do not see each other's reports.
+        let r = Uuid::new_v4();
+        let r = r.as_bytes();
+        let (lat0, lon0) = (
+            -50.0 + f64::from(r[0] % 100),
+            -170.0 + f64::from(u16::from_le_bytes([r[1], r[2]]) % 340),
+        );
+        let region =
+            farm_common::grid::region_of(&farm_common::grid::cell_for(lat0, lon0)).expect("region");
+        let tag = &r.map(|b| format!("{b:02x}")).concat()[..8];
+        let square = |lat: f64, lon: f64| {
+            json!([
+                [lon, lat],
+                [lon + 0.001, lat],
+                [lon + 0.001, lat + 0.001],
+                [lon, lat + 0.001]
+            ])
+            .to_string()
+        };
+        // Two farms in the region: one this agronomist advises, one another agronomist advises.
+        let farmer_id = Uuid::new_v4();
+        let (mine, theirs) = (Uuid::new_v4(), Uuid::new_v4());
+        let (my_field, their_field, no_place) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let fields = [
+            (mine, my_field, lat0 + 0.21, lon0 + 0.21, true),
+            (theirs, their_field, lat0 + 0.62, lon0 + 0.62, true),
+            (mine, no_place, lat0, lon0, false),
+        ];
+        for (farm_id, field_id, lat, lon, placed) in fields {
+            let boundary = placed.then(|| square(lat, lon));
+            let cell = placed.then(|| farm_common::grid::cell_for(lat + 0.0005, lon + 0.0005));
+            raw.query_unpaged(
+                "INSERT INTO fields_by_farm (farm_id, field_id, name, crop, boundary) VALUES (?, ?, 'Block', 'rice', ?)",
+                (farm_id, field_id, boundary),
+            )
+            .await
+            .expect("field");
+            raw.query_unpaged(
+                "INSERT INTO field_state (field_id, farm_id, farmer_id, crop, grid_cell) VALUES (?, ?, ?, 'rice', ?)",
+                (field_id, farm_id, farmer_id, cell),
+            )
+            .await
+            .expect("field_state");
+        }
+        let (me, other) = (Uuid::new_v4(), Uuid::new_v4());
+        for (agronomist, farm) in [(me, mine), (other, theirs)] {
+            raw.query_unpaged(
+                "INSERT INTO advised_farms (agronomist_id, farm_id) VALUES (?, ?)",
+                (agronomist, farm),
+            )
+            .await
+            .expect("advised_farms");
+        }
+        let (me_token, other_token) = (
+            token(&state, me, Role::Agronomist),
+            token(&state, other, Role::Agronomist),
+        );
+        let report = |field: Uuid| format!("/v1/fields/{field}/outbreaks");
+        let farmer = token(&state, farmer_id, Role::Farmer);
+
+        // Only agronomists report, only on fields they advise, and only where the field is.
+        let body = json!({ "pest": "Brown planthopper" });
+        let (status, _) = call(
+            &app,
+            "POST",
+            &report(my_field),
+            Some(&farmer),
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = call(
+            &app,
+            "POST",
+            &report(their_field),
+            Some(&me_token),
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, err) =
+            call(&app, "POST", &report(no_place), Some(&me_token), Some(body)).await;
+        assert_eq!(
+            (status, &err["error"]["code"]),
+            (StatusCode::UNPROCESSABLE_ENTITY, &json!("no_location"))
+        );
+        let (status, err) = call(
+            &app,
+            "POST",
+            &report(my_field),
+            Some(&me_token),
+            Some(json!({ "pest": " " })),
+        )
+        .await;
+        assert_eq!(
+            (status, &err["error"]["code"]),
+            (StatusCode::UNPROCESSABLE_ENTITY, &json!("invalid_outbreak"))
+        );
+
+        let (mine_pest, their_pest) = (
+            format!("Brown planthopper {tag}"),
+            format!("Leaf blast {tag}"),
+        );
+        let (status, created) = call(
+            &app,
+            "POST",
+            &report(my_field),
+            Some(&me_token),
+            Some(json!({ "pest": mine_pest, "note": "On a third of the hills" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["region_id"], region);
+        assert_eq!(created["advised"], true);
+        let (status, _) = call(
+            &app,
+            "POST",
+            &report(their_field),
+            Some(&other_token),
+            Some(json!({ "pest": their_pest, "note": "Near the canal" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+
+        let (status, map) = call(&app, "GET", "/v1/outbreaks", Some(&me_token), None).await;
+        assert_eq!(status, StatusCode::OK, "{map}");
+        assert_eq!(map["regions"], json!([region]));
+        let items = map["items"].as_array().expect("items");
+        let find = |pest: &str| {
+            items
+                .iter()
+                .find(|i| i["pest"] == pest)
+                .cloned()
+                .expect(pest)
+        };
+        let (own, near) = (find(&mine_pest), find(&their_pest));
+        let pos = |i: &Value| {
+            (
+                i["location"]["lat"].as_f64().expect("lat"),
+                i["location"]["lon"].as_f64().expect("lon"),
+            )
+        };
+        // My report: at the field, with its names and note.
+        assert_eq!(
+            (own["field_id"].as_str(), own["note"].as_str()),
+            (
+                Some(my_field.to_string().as_str()),
+                Some("On a third of the hills")
+            )
+        );
+        let (lat, lon) = pos(&own);
+        assert!(
+            (lat - (lat0 + 0.2105)).abs() < 1e-6 && (lon - (lon0 + 0.2105)).abs() < 1e-6,
+            "{own}"
+        );
+        // The other farm's: only its weather cell, no field, farm or note.
+        assert_eq!(near["advised"], false);
+        for hidden in ["field_id", "farm_name", "field_name", "note"] {
+            assert!(near.get(hidden).is_none(), "{hidden} leaked: {near}");
+        }
+        let cell = farm_common::grid::cell_for(lat0 + 0.6205, lon0 + 0.6205);
+        let (clat, clon) = farm_common::grid::cell_center(&cell).expect("cell");
+        assert_eq!(pos(&near), (clat, clon));
+        let at = |i: &Value| i["reported_at"].as_str().map(str::to_owned);
+        assert!(
+            items.iter().position(|i| i["pest"] == their_pest)
+                < items.iter().position(|i| i["pest"] == mine_pest),
+            "newest first"
+        );
+        assert!(at(&near) >= at(&own));
+
+        let (_, farms) = call(&app, "GET", "/v1/advised-farms", Some(&me_token), None).await;
+        let placed = farms["items"][0]["fields"]
+            .as_array()
+            .expect("fields")
+            .iter()
+            .filter(|f| f["location"].is_object())
+            .count();
+        assert_eq!(placed, 1, "{farms}");
     }
 
     #[tokio::test]
