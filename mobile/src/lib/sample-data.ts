@@ -20,6 +20,8 @@ export type Weather = {
 
 export type FieldSummary = {
   field_id: string;
+  /** The farm it is on; the sample fields have none. */
+  farm_id?: string;
   name: string;
   crop: string;
   stage: string;

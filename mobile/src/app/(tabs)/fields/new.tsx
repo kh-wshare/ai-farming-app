@@ -1,16 +1,17 @@
 // Add a field (FR-02): name, crop, planting date and the boundary, walked with the phone's GPS.
 // The farmer stands at each corner and taps "Add corner"; the app shows the area as it grows.
-// farm-api checks the outline again and works out the area itself.
+// farm-api checks the outline again and works out the area itself. A farmer with more than one
+// farm picks which it is on; one with none gets a farm made for them.
 import * as Location from "expo-location";
-import { useRouter } from "expo-router";
+import { useLocalSearchParams, useRouter } from "expo-router";
 import { Button, Card, Input, Spinner, Typography } from "heroui-native";
-import { type JSX, useState } from "react";
+import { type JSX, useEffect, useState } from "react";
 import { ScrollView, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 
 import { ChoicePill } from "@/components/choice-pill";
 import { ScreenHeader } from "@/components/screen-header";
-import { ApiError, api, isNetworkError, newIdempotencyKey } from "@/lib/api";
+import { ApiError, api, type Farm, isNetworkError, newIdempotencyKey } from "@/lib/api";
 import { useAuth } from "@/lib/auth";
 import { addCorner, plantingDate, type Point, ringAreaHa, toFieldSummary } from "@/lib/field-setup";
 import { type MessageKey, useI18n } from "@/lib/i18n";
@@ -34,8 +35,11 @@ const MAX_CORNERS = 500;
 
 export default function NewFieldScreen(): JSX.Element {
   const router = useRouter();
+  const params = useLocalSearchParams<{ farmId?: string }>();
   const { t, locale } = useI18n();
   const { session } = useAuth();
+  const [farms, setFarms] = useState<Farm[] | null>(null);
+  const [farmId, setFarmId] = useState<string | null>(params.farmId ?? null);
   const [name, setName] = useState("");
   const [crop, setCrop] = useState<Crop>("rice");
   const [planted, setPlanted] = useState("");
@@ -46,6 +50,22 @@ export default function NewFieldScreen(): JSX.Element {
   const [error, setError] = useState<MessageKey | null>(null);
   // One key per form, so saving again after a lost answer gives the same field, not a second one.
   const [idempotencyKey] = useState(newIdempotencyKey);
+
+  useEffect(() => {
+    let current = true;
+    api
+      .farms()
+      .then(({ items }) => {
+        if (!current) return;
+        setFarms(items);
+        setFarmId((id) => (items.some((f) => f.farm_id === id) ? id : (items[0]?.farm_id ?? null)));
+      })
+      // Offline: saving will say so. Online again, saving reads the farms itself.
+      .catch(() => undefined);
+    return () => {
+      current = false;
+    };
+  }, []);
 
   const area = ringAreaHa(corners);
   const dateOk = planted.trim() === "" || plantingDate(planted) !== null;
@@ -79,9 +99,11 @@ export default function NewFieldScreen(): JSX.Element {
     setError(null);
     setSaving(true);
     try {
-      const farms = (await api.farms()).items;
+      const known = farms ?? (await api.farms()).items;
       const farm =
-        farms[0] ?? (await api.createFarm(t("setup.defaultFarmName"), `${idempotencyKey}-farm`));
+        known.find((f) => f.farm_id === farmId) ??
+        known[0] ??
+        (await api.createFarm(t("setup.defaultFarmName"), `${idempotencyKey}-farm`));
       const field = await api.createField(
         farm.farm_id,
         {
@@ -129,6 +151,22 @@ export default function NewFieldScreen(): JSX.Element {
                 maxLength={80}
               />
             </View>
+
+            {farms && farms.length > 1 && (
+              <View className="gap-2">
+                <Typography weight="semibold">{t("setup.farm")}</Typography>
+                <View className="flex-row flex-wrap gap-2">
+                  {farms.map((f) => (
+                    <ChoicePill
+                      key={f.farm_id}
+                      label={f.name}
+                      selected={farmId === f.farm_id}
+                      onPress={() => setFarmId(f.farm_id)}
+                    />
+                  ))}
+                </View>
+              </View>
+            )}
 
             <View className="gap-2">
               <Typography weight="semibold">{t("setup.crop")}</Typography>
