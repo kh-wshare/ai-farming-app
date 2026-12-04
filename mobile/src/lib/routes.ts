@@ -13,3 +13,10 @@ export function adviceHref(item: Pick<FeedItem, "decision_id">) {
 export function fieldHref(fieldId: string) {
   return { pathname: "/fields/[id]", params: { id: fieldId } } as const;
 }
+
+export const NEW_FIELD_HREF = "/fields/new" as const;
+
+/** Pair a device with a field by its QR code. */
+export function pairHref(fieldId: string) {
+  return { pathname: "/fields/pair", params: { fieldId } } as const;
+}

@@ -40,6 +40,20 @@
           "cameraPermission": "Take a photo of a leaf so the app can check it for pests and disease.",
           "microphonePermission": false
         }
+      ],
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "Scan the QR code on a sensor or valve to add it to your field.",
+          "microphonePermission": false,
+          "recordAudioAndroid": false
+        }
+      ],
+      [
+        "expo-location",
+        {
+          "locationWhenInUsePermission": "Mark the corners of your field as you walk round it."
+        }
       ]
     ],
     "experiments": {

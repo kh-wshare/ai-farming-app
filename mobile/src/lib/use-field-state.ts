@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 import { api, type FieldState } from "./api";
 import { useAuth } from "./auth";
@@ -18,10 +18,14 @@ const EMPTY: FieldStateView = { state: null, savedAt: null };
  * so when the server can't be reached the screen shows the last one with its time. Screens fall
  * back to sample data when there is neither.
  */
-export function useFieldState(fieldId: string | undefined): FieldStateView {
+export function useFieldState(
+  fieldId: string | undefined
+): FieldStateView & { reload: () => void } {
   const { session } = useAuth();
   const farmerId = session?.user.user_id;
   const [view, setView] = useState<FieldStateView>(EMPTY);
+  const [version, setVersion] = useState(0);
+  const reload = useCallback(() => setVersion((v) => v + 1), []);
 
   useEffect(() => {
     if (!fieldId) return;
@@ -42,7 +46,7 @@ export function useFieldState(fieldId: string | undefined): FieldStateView {
     return () => {
       current = false;
     };
-  }, [fieldId, farmerId]);
+  }, [fieldId, farmerId, version]);
 
-  return view.state?.field_id === fieldId ? view : EMPTY;
+  return { ...(view.state?.field_id === fieldId ? view : EMPTY), reload };
 }

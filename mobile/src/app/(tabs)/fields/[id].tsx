@@ -1,23 +1,25 @@
 // Screen 4 · Field detail: stats, devices, recent decisions (design canvas; FR-03, FR-08).
 //
 // Soil moisture, its target band, the daily water limit and automation come from farm-api's
-// field state when it answers. Devices, water used, soil temperature and decisions have no route
-// yet and are sample data.
+// field state, and the devices from its device list. A soil reading can be entered by hand.
+// Water used, soil temperature, the moisture chart and decisions have no route yet: the sample
+// fields show sample values, and other fields leave them out.
 import { useLocalSearchParams, useRouter } from "expo-router";
-import { Card, Chip, Tabs, Typography, useToast } from "heroui-native";
+import { Card, Chip, Spinner, Tabs, Typography } from "heroui-native";
 import { type JSX, useState } from "react";
 import { ScrollView, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 
 import { DecisionsCard } from "@/components/field/decisions-card";
 import { DevicesCard } from "@/components/field/devices-card";
+import { ManualReadingCard } from "@/components/field/manual-reading-card";
 import { StatTile } from "@/components/field/stat-tile";
 import { MOISTURE_TEXT } from "@/components/home/fields-card";
 import { MoistureChart } from "@/components/moisture-chart";
 import { OfflineBanner } from "@/components/offline-banner";
 import { ScreenHeader } from "@/components/screen-header";
 import { useI18n } from "@/lib/i18n";
-import { adviceHref } from "@/lib/routes";
+import { adviceHref, pairHref } from "@/lib/routes";
 import {
   type DecisionSummary,
   moistureTone,
@@ -25,7 +27,9 @@ import {
   sampleField,
   sampleFieldDetail,
 } from "@/lib/sample-data";
+import { useDevices } from "@/lib/use-devices";
 import { useFieldState } from "@/lib/use-field-state";
+import { useFieldSummary } from "@/lib/use-fields";
 
 /** Soil above this is hot enough to stress most crops. */
 const HOT_SOIL_C = 35;
@@ -36,14 +40,21 @@ type Tab = "overview" | "sensors" | "history";
 export default function FieldScreen(): JSX.Element {
   const { id } = useLocalSearchParams<{ id: string }>();
   const router = useRouter();
-  const { toast } = useToast();
   const { t, locale } = useI18n();
   const [tab, setTab] = useState<Tab>("overview");
-  const [sample] = useState(() => sampleFieldDetail(id));
-  const { state: live, savedAt } = useFieldState(id);
-  const field = sampleField(id);
+  const [sample] = useState(() => (sampleField(id) ? sampleFieldDetail(id) : null));
+  const { state: live, savedAt, reload } = useFieldState(id);
+  const field = useFieldSummary(id);
+  const devices = useDevices(id, sample?.devices ?? null);
 
-  if (!field) {
+  if (field === undefined) {
+    return (
+      <SafeAreaView className="flex-1 items-center justify-center bg-background">
+        <Spinner />
+      </SafeAreaView>
+    );
+  }
+  if (field === null) {
     return (
       <SafeAreaView className="flex-1 gap-4 bg-background px-4 pt-2" edges={["top"]}>
         <ScreenHeader title={t("home.yourFields")} onBack={() => router.back()} />
@@ -56,19 +67,23 @@ export default function FieldScreen(): JSX.Element {
     );
   }
 
-  const moisture = Math.round(live?.soil_moisture ?? field.soil_moisture_pct);
+  const reading = live ? live.soil_moisture : field.soil_moisture_pct;
+  const moisture = reading === null ? null : Math.round(reading);
   const low = live?.thresholds.moisture_low ?? field.target_min_pct;
-  const high = live?.thresholds.moisture_high ?? sample.target_max_pct;
-  const maxLitres = live?.max_litres_day ?? sample.max_litres_day;
-  const automation = live?.automation_enabled ?? sample.automation_enabled;
-  const threshold = Math.round((live?.auto_threshold ?? sample.auto_threshold) * 100);
-  const tone = moistureTone({ soil_moisture_pct: moisture, target_min_pct: low });
+  const high = live?.thresholds.moisture_high ?? sample?.target_max_pct ?? null;
+  const automation = live?.automation_enabled ?? sample?.automation_enabled ?? false;
+  const threshold = Math.round((live?.auto_threshold ?? sample?.auto_threshold ?? 0.85) * 100);
+  const tone =
+    moisture === null ? null : moistureTone({ soil_moisture_pct: moisture, target_min_pct: low });
 
   const subtitle = `${field.crop} · ${field.stage} · ${field.area_ha.toLocaleString(locale)} ha`;
   const openDecision = (d: DecisionSummary) => {
     if (d.decision_id === SAMPLE_ADVICE_ID) router.push(adviceHref({ decision_id: "" }));
   };
-  const addDevice = () => toast.show({ label: t("field.addDeviceSoon") });
+  const addDevice = () => router.push(pairHref(id));
+  const devicesCard =
+    devices === null ? <Spinner /> : <DevicesCard devices={devices} onAdd={addDevice} />;
+  const decisions = sample?.decisions ?? [];
 
   return (
     <SafeAreaView className="flex-1 bg-background" edges={["top"]}>
@@ -78,9 +93,11 @@ export default function FieldScreen(): JSX.Element {
           subtitle={subtitle}
           onBack={() => router.back()}
           trailing={
-            <Chip color={tone} variant="soft">
-              {t(`field.status.${tone}`)}
-            </Chip>
+            tone && (
+              <Chip color={tone} variant="soft">
+                {t(`field.status.${tone}`)}
+              </Chip>
+            )
           }
         />
 
@@ -101,23 +118,15 @@ export default function FieldScreen(): JSX.Element {
               <View className="flex-row gap-3">
                 <StatTile
                   label={t("field.soilMoisture")}
-                  value={`${moisture}%`}
-                  valueClassName={MOISTURE_TEXT[tone]}
-                  caption={t("field.target", { low, high })}
-                />
-                <StatTile
-                  label={t("field.waterToday")}
-                  value={`${sample.water_today_l.toLocaleString(locale)} L`}
-                  caption={t("field.dailyLimit", { litres: maxLitres.toLocaleString(locale) })}
-                />
-              </View>
-              <View className="flex-row gap-3">
-                <StatTile
-                  label={t("field.soilTemp")}
-                  value={`${sample.soil_temp_c}°C`}
-                  caption={t(
-                    sample.soil_temp_c > HOT_SOIL_C ? "field.tempHigh" : "field.tempNormal"
-                  )}
+                  value={moisture === null ? "—" : `${moisture}%`}
+                  valueClassName={tone ? MOISTURE_TEXT[tone] : undefined}
+                  caption={
+                    moisture === null
+                      ? t("home.noReading")
+                      : high === null
+                        ? t("field.targetFrom", { low })
+                        : t("field.target", { low, high })
+                  }
                 />
                 <StatTile
                   label={t("field.automation")}
@@ -129,31 +138,63 @@ export default function FieldScreen(): JSX.Element {
                   }
                 />
               </View>
+              {sample && (
+                <View className="flex-row gap-3">
+                  <StatTile
+                    label={t("field.waterToday")}
+                    value={`${sample.water_today_l.toLocaleString(locale)} L`}
+                    caption={t("field.dailyLimit", {
+                      litres: (live?.max_litres_day ?? sample.max_litres_day).toLocaleString(
+                        locale
+                      ),
+                    })}
+                  />
+                  <StatTile
+                    label={t("field.soilTemp")}
+                    value={`${sample.soil_temp_c}°C`}
+                    caption={t(
+                      sample.soil_temp_c > HOT_SOIL_C ? "field.tempHigh" : "field.tempNormal"
+                    )}
+                  />
+                </View>
+              )}
             </View>
-            <DevicesCard devices={sample.devices} onAdd={addDevice} />
-            <DecisionsCard
-              title={t("field.recentDecisions")}
-              decisions={sample.decisions.slice(0, RECENT)}
-              onOpen={openDecision}
-            />
+            {devices !== null && devices.length === 0 && (
+              <ManualReadingCard fieldId={id} onSaved={reload} />
+            )}
+            {devicesCard}
+            {decisions.length > 0 && (
+              <DecisionsCard
+                title={t("field.recentDecisions")}
+                decisions={decisions.slice(0, RECENT)}
+                onOpen={openDecision}
+              />
+            )}
           </Tabs.Content>
 
           <Tabs.Content value="sensors" className="gap-4 pt-4">
-            <Card>
-              <Card.Body className="gap-3">
-                <Typography.Heading type="h5">{t("field.moistureChart")}</Typography.Heading>
-                <MoistureChart points={sample.moisture_24h} target={low} />
-              </Card.Body>
-            </Card>
-            <DevicesCard devices={sample.devices} onAdd={addDevice} />
+            {sample && (
+              <Card>
+                <Card.Body className="gap-3">
+                  <Typography.Heading type="h5">{t("field.moistureChart")}</Typography.Heading>
+                  <MoistureChart points={sample.moisture_24h} target={low} />
+                </Card.Body>
+              </Card>
+            )}
+            {devicesCard}
+            <ManualReadingCard fieldId={id} onSaved={reload} />
           </Tabs.Content>
 
           <Tabs.Content value="history" className="pt-4">
-            <DecisionsCard
-              title={t("field.allDecisions")}
-              decisions={sample.decisions}
-              onOpen={openDecision}
-            />
+            {decisions.length > 0 ? (
+              <DecisionsCard
+                title={t("field.allDecisions")}
+                decisions={decisions}
+                onOpen={openDecision}
+              />
+            ) : (
+              <Typography.Paragraph color="muted">{t("field.noDecisions")}</Typography.Paragraph>
+            )}
           </Tabs.Content>
         </Tabs>
       </ScrollView>

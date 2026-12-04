@@ -128,6 +128,12 @@ impl Proposal {
 pub const WAKE_SHARDS: u32 = 1024;
 
 /// Shard a field's wake events go to.
+/// The id under which a field's hand-measured readings are stored in `sensor_readings` (FR-03):
+/// fixed per field, so they can be read back like a sensor's.
+pub fn manual_device_id(field_id: Uuid) -> Uuid {
+    Uuid::new_v5(&field_id, b"manual-readings")
+}
+
 pub fn wake_shard(field_id: Uuid) -> u32 {
     // FNV-1a over the UUID bytes: stable across processes and Rust versions.
     let mut hash: u32 = 0x811c_9dc5;
