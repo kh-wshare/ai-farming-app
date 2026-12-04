@@ -25,17 +25,18 @@ if [[ -f "$CSV" ]]; then
   echo "→ simulated devices from $CSV"
   # Columns: farm_id,field_id,device_id[,kind]. A field's valve comes after its sensors, so the
   # UPDATE that turns automation on lands after the field_state INSERT. Simulated readings all fall
-  # in one 15-minute bucket during a short run, which caps the model's confidence at 0.78, so
-  # fields with a valve get a 0.7 opt-in threshold to exercise the command path. Each field is its
-  # own farmer (farmer_id = field_id), so decisions fill many feeds for the load test's feed check.
+  # in one 15-minute bucket during a short run and the sim cell has no forecast, so the rules give
+  # them low confidence (about 0.6); fields with a valve get a 0.5 opt-in threshold, and no daily
+  # water cap (0), to exercise the command path. Each field is its own farmer (farmer_id =
+  # field_id), so decisions fill many feeds for the load test's feed check.
   awk -F, '{
     kind = ($4 == "" ? "soil" : $4);
     printf "INSERT INTO farm.devices (device_id, field_id, kind) VALUES (%s, %s, '"'"'%s'"'"');\n", $3, $2, kind;
     printf "INSERT INTO farm.devices_by_field (field_id, device_id, kind) VALUES (%s, %s, '"'"'%s'"'"');\n", $2, $3, kind;
     if (kind == "soil") {
-      printf "INSERT INTO farm.field_state (field_id, farm_id, farmer_id, crop, stage, grid_cell, automation_enabled, auto_threshold, max_litres_day) VALUES (%s, %s, %s, '"'"'rice'"'"', '"'"'tillering'"'"', '"'"'cell-sim'"'"', false, 0.85, 4000);\n", $2, $1, $2;
+      printf "INSERT INTO farm.field_state (field_id, farm_id, farmer_id, crop, stage, grid_cell, automation_enabled, auto_threshold, max_litres_day) VALUES (%s, %s, %s, '"'"'rice'"'"', '"'"'tillering'"'"', '"'"'cell-sim'"'"', false, 0.85, 0);\n", $2, $1, $2;
     } else if (kind == "valve") {
-      printf "UPDATE farm.field_state SET automation_enabled = true, auto_threshold = 0.7 WHERE field_id = %s;\n", $2;
+      printf "UPDATE farm.field_state SET automation_enabled = true, auto_threshold = 0.5 WHERE field_id = %s;\n", $2;
     }
   }' "$CSV" | $CQLSH
 fi
