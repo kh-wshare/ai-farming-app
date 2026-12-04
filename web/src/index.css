@@ -6,11 +6,22 @@
  * Farm theme: HeroUI v3 tokens with a green accent instead of the default blue.
  * Same values as mobile/src/global.css so web and app look the same.
  * #15803D ≈ oklch(0.527 0.137 150.07): white text on it passes 4.5:1.
+ *
+ * HeroUI's default status colours are too light for text on white (text-warning is 2:1), and
+ * its dark-mode red is too dark for text on the surface. These shades pass 4.5:1 as text, on
+ * buttons and in soft chips: `node scripts/check-contrast.mjs` checks every pair.
  */
 :root,
 [data-theme="light"] {
   --accent: oklch(0.527 0.137 150.07);
   --accent-foreground: oklch(1 0 0);
+  --muted: oklch(0.53 0.014 286);
+  --success: oklch(0.53 0.13 155);
+  --success-foreground: oklch(1 0 0);
+  --warning: oklch(0.555 0.15 55);
+  --warning-foreground: oklch(1 0 0);
+  --danger: oklch(0.54 0.21 27);
+  --danger-foreground: oklch(1 0 0);
   --radius: 0.75rem;
 }
 
@@ -18,6 +29,33 @@
 [data-theme="dark"] {
   --accent: oklch(0.72 0.17 150);
   --accent-foreground: oklch(0.2 0.03 150);
+  /* HeroUI's own dark values: the light ones above are on :root, so they would leak in here. */
+  --muted: oklch(70.5% 0.015 286.067);
+  --success: oklch(0.7329 0.1935 150.81);
+  --success-foreground: oklch(0.2103 0.0059 285.89);
+  --warning: oklch(0.8203 0.1388 76.34);
+  --warning-foreground: oklch(0.2103 0.0059 285.89);
+  --danger: oklch(0.7 0.18 22);
+  --danger-foreground: oklch(0.2103 0.0059 285.89);
+}
+
+/*
+ * Touch targets ≥ 44 px on touch screens. HeroUI sizes its controls for a mouse (buttons 32–40 px,
+ * tabs 32 px, the close button 24 px); with a finger they grow, and mouse users keep the compact
+ * table.
+ */
+@layer components {
+  @media (pointer: coarse) {
+    .button,
+    .tabs__tab,
+    .switch {
+      min-height: 2.75rem;
+    }
+    .close-button {
+      min-width: 2.75rem;
+      min-height: 2.75rem;
+    }
+  }
 }
 
 html {

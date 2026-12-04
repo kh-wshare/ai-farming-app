@@ -10,18 +10,29 @@
 /*
  * Farm theme: HeroUI tokens with a green accent instead of the default blue.
  * Same values as web/src/index.css so the app and dashboard look the same.
+ * The status colours replace HeroUI's defaults, which are too light for text on white in light
+ * mode and too dark a red in dark mode: `node scripts/check-contrast.mjs` checks every pair.
  */
 @layer theme {
   :root {
     @variant light {
       --accent: oklch(0.527 0.137 150.07);
       --accent-foreground: oklch(1 0 0);
+      --muted: oklch(0.53 0.014 286);
+      --success: oklch(0.53 0.13 155);
+      --success-foreground: oklch(1 0 0);
+      --warning: oklch(0.555 0.15 55);
+      --warning-foreground: oklch(1 0 0);
+      --danger: oklch(0.54 0.21 27);
+      --danger-foreground: oklch(1 0 0);
       /* Water: irrigation chips and amounts in the design. */
       --water: oklch(0.55 0.19 258);
     }
     @variant dark {
       --accent: oklch(0.72 0.17 150);
       --accent-foreground: oklch(0.2 0.03 150);
+      --danger: oklch(0.7 0.18 22);
+      --danger-foreground: oklch(0.2103 0.0059 285.89);
       --water: oklch(0.72 0.14 250);
     }
   }

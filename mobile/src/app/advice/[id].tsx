@@ -291,6 +291,8 @@ function AdviceDetail({ advice, isSample, detail: live }: Props): JSX.Element {
                 isSelected={autoEnabled}
                 onSelectedChange={(on) => void setAutomation(on)}
                 accessibilityLabel={t("advice.autoTitle")}
+                // The switch is 24 px tall: widen the tap area to 44 px.
+                hitSlop={10}
               />
             </Card.Body>
           </Card>
