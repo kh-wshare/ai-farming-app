@@ -316,11 +316,11 @@ impl Store {
                 "SELECT created_at, field_id, decision_id, title, reason, confidence, status, action, litres \
                  FROM feed_by_farmer WHERE farmer_id = ? LIMIT ?").await?,
             get_forecast: prepare(&session, t, Consistency::LocalOne, true,
-                "SELECT forecast_at, hour, rain_mm, temp_c, humidity, wind_kmh FROM weather_by_cell \
+                "SELECT forecast_at, hour, rain_mm, temp_c, humidity, wind_kmh, weather_code FROM weather_by_cell \
                  WHERE grid_cell = ? LIMIT 48").await?,
             insert_forecast: prepare(&session, t, Consistency::LocalQuorum, true,
                 "INSERT INTO weather_by_cell (grid_cell, forecast_at, hour, rain_mm, temp_c, humidity, \
-                 wind_kmh) VALUES (?, ?, ?, ?, ?, ?, ?)").await?,
+                 wind_kmh, weather_code) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").await?,
             list_cells: prepare(&session, t, Consistency::LocalOne, true,
                 "SELECT grid_cell FROM weather_cells WHERE shard = ?").await?,
             fields_in_cell: prepare(&session, t, Consistency::LocalOne, true,
@@ -683,6 +683,7 @@ impl Store {
             Option<f32>,
             Option<f32>,
             Option<f32>,
+            Option<i16>,
         );
         let rows = self
             .exec(&self.q.get_forecast, (grid_cell,))
@@ -691,7 +692,7 @@ impl Store {
         let mut newest = None;
         let mut hours = Vec::new();
         for r in rows.rows::<Row>()? {
-            let (forecast_at, hour, rain_mm, temp_c, humidity, wind_kmh) = r?;
+            let (forecast_at, hour, rain_mm, temp_c, humidity, wind_kmh, weather_code) = r?;
             // Rows run newest forecast first; stop where an older forecast begins.
             if *newest.get_or_insert(forecast_at) != forecast_at {
                 break;
@@ -702,6 +703,7 @@ impl Store {
                 temp_c: temp_c.unwrap_or_default(),
                 humidity: humidity.unwrap_or_default(),
                 wind_kmh: wind_kmh.unwrap_or_default(),
+                weather_code,
             });
         }
         Ok(newest.map(|at| (at, hours)))
@@ -725,6 +727,7 @@ impl Store {
                     h.temp_c,
                     h.humidity,
                     h.wind_kmh,
+                    h.weather_code,
                 ),
             )
         });

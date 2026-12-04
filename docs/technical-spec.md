@@ -320,6 +320,7 @@ CREATE TABLE farm.weather_by_cell (
   forecast_at timestamp,
   hour        timestamp,
   rain_mm float, temp_c float, humidity float, wind_kmh float,
+  weather_code smallint,                         -- WMO code from Open-Meteo (V010); empty before V010
   PRIMARY KEY ((grid_cell), forecast_at, hour)
 ) WITH CLUSTERING ORDER BY (forecast_at DESC, hour ASC)
   AND default_time_to_live = 604800;          -- 7 days
@@ -417,6 +418,7 @@ Driver settings: token-aware + shard-aware load balancing, prepared statements c
 | GET / POST | `/v1/fields/{field_id}/devices` | List devices with last-seen and battery / pair a device (QR code); the device key is returned once | farmer, manager |
 | POST | `/v1/fields/{field_id}/readings` | Soil moisture measured by hand (`soil_moisture` 0–100, optional `measured_at` up to 7 days old), for a field without a sensor. Stored under a per-field manual device id and wakes the field's loop | farmer, manager |
 | GET | `/v1/fields/{field_id}/state` | Current state + last decision | farmer, manager, agronomist |
+| GET | `/v1/fields/{field_id}/weather` | The app's weather card from the field's cell forecast (Q5): the hour in progress (temperature, condition from the WMO code, humidity, wind), hours until rain (≥ 0.5 mm in an hour) and whole dry days. 404 `no_forecast` when the cell has none, or it has run out | farmer, manager, agronomist |
 | POST | `/v1/fields/{field_id}/readings` | Manual reading (no sensor) | farmer |
 | GET | `/v1/feed?cursor=` | Recommendations feed (paged, < 50 KB). Fetching it marks the app as synced | farmer, manager |
 | POST / DELETE | `/v1/push-tokens`, `/v1/push-tokens/{token}` | Register (or renew) / remove this phone's FCM token: at sign-in and every start / at sign-out. Registering takes the token from any other user | farmer, manager, agronomist |

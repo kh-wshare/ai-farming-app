@@ -1,8 +1,8 @@
 // Sample data from the design canvas.
 //
 // * Advice: shown while farm-api can't be reached (offline, FR-17).
-// * Weather and fields: farm-api has no routes for them yet (weather is UC-4, field list is
-//   GET /v1/farms/{farm_id}/fields), so Home always shows these until those routes land.
+// * Weather and fields: shown under demo sign-in, which has no server. Signed in, they come from
+//   GET /v1/fields/{id}/weather and GET /v1/farms/{farm_id}/fields.
 import type { FeedItem } from "./api";
 
 export type WeatherCondition = "clear" | "partly_cloudy" | "cloudy" | "rain" | "storm";
@@ -12,9 +12,9 @@ export type Weather = {
   condition: WeatherCondition;
   humidity_pct: number;
   wind_kmh: number;
-  /** Days with no rain in the forecast; 0 when rain is expected. */
+  /** Whole days with no rain in the forecast; 0 when rain comes within a day. */
   dry_days: number;
-  /** Hours until rain, when it is expected. */
+  /** Hours until rain, 0 when it is raining now. Absent when the forecast has no rain. */
   rain_in_hours?: number;
 };
 

@@ -90,6 +90,9 @@ pub struct ForecastHour {
     /// Relative humidity, percent.
     pub humidity: f32,
     pub wind_kmh: f32,
+    /// WMO weather code (Open-Meteo's `weather_code`). `None` on forecasts pulled before V010.
+    #[serde(default)]
+    pub weather_code: Option<i16>,
 }
 
 /// What a model proposes before the safety guard checks it.

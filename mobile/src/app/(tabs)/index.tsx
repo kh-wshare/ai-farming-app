@@ -1,5 +1,5 @@
 // Screen 2 · Home: weather, today's advice, fields (design canvas; FR-09, FR-17 offline).
-// Weather is sample data; the fields come from farm-api (use-fields.ts).
+// Weather is the first field's (use-weather.ts); the fields come from farm-api (use-fields.ts).
 // The feed and its offline copy come from FeedProvider (lib/feed.tsx).
 import { useRouter } from "expo-router";
 import { Card, Chip, Skeleton, Typography } from "heroui-native";
@@ -17,9 +17,9 @@ import { useAuth } from "@/lib/auth";
 import { useFeed } from "@/lib/feed";
 import { useI18n } from "@/lib/i18n";
 import { adviceHref, fieldHref } from "@/lib/routes";
-import { SAMPLE_WEATHER } from "@/lib/sample-data";
 import { useAnswer } from "@/lib/use-answer";
 import { useFields } from "@/lib/use-fields";
+import { useWeather } from "@/lib/use-weather";
 
 export default function HomeTab(): JSX.Element {
   const router = useRouter();
@@ -27,6 +27,7 @@ export default function HomeTab(): JSX.Element {
   const { session, signOut } = useAuth();
   const feed = useFeed();
   const { fields } = useFields();
+  const weather = useWeather(fields?.[0]?.field_id);
   const { busy, send } = useAnswer();
   const [refreshing, setRefreshing] = useState(false);
 
@@ -61,7 +62,7 @@ export default function HomeTab(): JSX.Element {
 
         {feed.state === "offline" && <OfflineBanner savedAt={feed.savedAt} />}
 
-        <WeatherCard weather={SAMPLE_WEATHER} />
+        {weather && <WeatherCard weather={weather} />}
 
         <View className="gap-3">
           <View className="flex-row items-center justify-between">

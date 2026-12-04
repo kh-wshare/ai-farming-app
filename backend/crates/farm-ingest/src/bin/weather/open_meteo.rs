@@ -1,4 +1,5 @@
-//! Open-Meteo forecast API: hourly rain, temperature, humidity and wind for many points per call.
+//! Open-Meteo forecast API: hourly rain, temperature, humidity, wind and weather code for many
+//! points per call.
 //! <https://open-meteo.com/en/docs>
 
 use std::time::Duration;
@@ -10,7 +11,8 @@ use serde::Deserialize;
 
 /// Hours of forecast kept per pull (`weather_by_cell`, Q5 reads 48).
 pub const HOURS: u32 = 48;
-const HOURLY: &str = "precipitation,temperature_2m,relative_humidity_2m,wind_speed_10m";
+const HOURLY: &str =
+    "precipitation,temperature_2m,relative_humidity_2m,wind_speed_10m,weather_code";
 
 pub struct OpenMeteo {
     http: reqwest::Client,
@@ -105,6 +107,9 @@ struct Hourly {
     temperature_2m: Vec<Option<f32>>,
     relative_humidity_2m: Vec<Option<f32>>,
     wind_speed_10m: Vec<Option<f32>>,
+    /// Absent from a response that did not ask for it: every hour's code is then unknown.
+    #[serde(default)]
+    weather_code: Vec<Option<i16>>,
 }
 
 /// Parses a response for `expected` points. Hours missing rain or temperature are dropped.
@@ -132,6 +137,7 @@ pub fn parse(body: &[u8], expected: usize) -> Result<Vec<Vec<ForecastHour>>> {
             ]
             .iter()
             .any(|&len| len != n)
+                || !(h.weather_code.is_empty() || h.weather_code.len() == n)
             {
                 bail!("Open-Meteo hourly arrays have different lengths");
             }
@@ -143,6 +149,7 @@ pub fn parse(body: &[u8], expected: usize) -> Result<Vec<Vec<ForecastHour>>> {
                         temp_c: h.temperature_2m[i]?,
                         humidity: h.relative_humidity_2m[i].unwrap_or_default(),
                         wind_kmh: h.wind_speed_10m[i].unwrap_or_default(),
+                        weather_code: h.weather_code.get(i).copied().flatten(),
                     })
                 })
                 .collect())
@@ -169,6 +176,20 @@ mod tests {
         assert_eq!(hours[1].rain_mm, 1.2);
         assert_eq!(hours[1].humidity, 82.0);
         assert_eq!(hours[1].wind_kmh, 0.0, "missing wind reads as calm");
+        assert_eq!(hours[1].weather_code, None, "no codes asked for");
+    }
+
+    #[test]
+    fn parses_weather_codes() {
+        let with = ONE.replace(
+            r#""wind_speed_10m":[5.4,null,3.0]"#,
+            r#""wind_speed_10m":[5.4,null,3.0],"weather_code":[2,null,61]"#,
+        );
+        let f = parse(with.as_bytes(), 1).expect("valid");
+        let codes: Vec<_> = f[0].iter().map(|h| h.weather_code).collect();
+        assert_eq!(codes, [Some(2), None]);
+        let ragged = with.replace("[2,null,61]", "[2]");
+        assert!(parse(ragged.as_bytes(), 1).is_err());
     }
 
     #[test]
