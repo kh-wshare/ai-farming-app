@@ -1,4 +1,5 @@
 // Screen 2 · Home: weather, today's advice, fields (design canvas; FR-09, FR-17 offline).
+// Weather is sample data; the fields come from farm-api (use-fields.ts).
 // The feed and its offline copy come from FeedProvider (lib/feed.tsx).
 import { useRouter } from "expo-router";
 import { Card, Chip, Skeleton, Typography } from "heroui-native";
@@ -16,14 +17,16 @@ import { useAuth } from "@/lib/auth";
 import { useFeed } from "@/lib/feed";
 import { useI18n } from "@/lib/i18n";
 import { adviceHref, fieldHref } from "@/lib/routes";
-import { SAMPLE_FIELDS, SAMPLE_WEATHER } from "@/lib/sample-data";
+import { SAMPLE_WEATHER } from "@/lib/sample-data";
 import { useAnswer } from "@/lib/use-answer";
+import { useFields } from "@/lib/use-fields";
 
 export default function HomeTab(): JSX.Element {
   const router = useRouter();
   const { t } = useI18n();
   const { session, signOut } = useAuth();
   const feed = useFeed();
+  const { fields } = useFields();
   const { busy, send } = useAnswer();
   const [refreshing, setRefreshing] = useState(false);
 
@@ -101,7 +104,11 @@ export default function HomeTab(): JSX.Element {
             <Typography.Heading type="h5">{t("home.yourFields")}</Typography.Heading>
             <TextLink onPress={() => router.push("/fields")}>{t("home.seeAll")}</TextLink>
           </View>
-          <FieldsCard fields={SAMPLE_FIELDS} onOpen={(id) => router.push(fieldHref(id))} />
+          {fields === null ? (
+            <Skeleton className="h-24 rounded-2xl" />
+          ) : (
+            <FieldsCard fields={fields} onOpen={(id) => router.push(fieldHref(id))} />
+          )}
         </View>
       </ScrollView>
     </SafeAreaView>

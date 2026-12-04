@@ -24,7 +24,8 @@ export type FieldSummary = {
   crop: string;
   stage: string;
   area_ha: number;
-  soil_moisture_pct: number;
+  /** Null until the field has a reading. */
+  soil_moisture_pct: number | null;
   /** Bottom of the target moisture range for this crop and stage. */
   target_min_pct: number;
 };
@@ -32,9 +33,10 @@ export type FieldSummary = {
 export type MoistureTone = "danger" | "warning" | "success";
 
 /** Below target is dry; within 3 points above it is getting close; otherwise fine. */
-export function moistureTone(
-  field: Pick<FieldSummary, "soil_moisture_pct" | "target_min_pct">
-): MoistureTone {
+export function moistureTone(field: {
+  soil_moisture_pct: number;
+  target_min_pct: number;
+}): MoistureTone {
   if (field.soil_moisture_pct < field.target_min_pct) return "danger";
   if (field.soil_moisture_pct < field.target_min_pct + 3) return "warning";
   return "success";
@@ -161,7 +163,8 @@ export type Device = {
   name: string;
   kind: "soil" | "valve" | "weather";
   online: boolean;
-  last_seen: string;
+  /** Null for a paired device that has not reported yet. */
+  last_seen: string | null;
   /** Percent; null for a device on mains power. */
   battery_pct: number | null;
   valve_open?: boolean;

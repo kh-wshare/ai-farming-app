@@ -4,8 +4,15 @@ import { Fragment, type JSX } from "react";
 import { View } from "react-native";
 
 import { TextLink } from "@/components/text-link";
-import { timeAgo, useI18n } from "@/lib/i18n";
+import type { DeviceKind } from "@/lib/field-setup";
+import { type MessageKey, timeAgo, useI18n } from "@/lib/i18n";
 import { type Device, LOW_BATTERY_PCT } from "@/lib/sample-data";
+
+export const KIND_LABEL: Record<DeviceKind, MessageKey> = {
+  soil: "device.soil",
+  valve: "device.valve",
+  weather: "device.weather",
+};
 
 type Props = { devices: Device[]; onAdd: () => void };
 
@@ -20,6 +27,9 @@ export function DevicesCard({ devices, onAdd }: Props): JSX.Element {
           <Typography.Heading type="h5">{t("field.devices")}</Typography.Heading>
           <TextLink onPress={onAdd}>{t("field.addDevice")}</TextLink>
         </View>
+        {devices.length === 0 && (
+          <Typography.Paragraph color="muted">{t("field.noDevices")}</Typography.Paragraph>
+        )}
         {devices.map((device, i) => (
           <Fragment key={device.device_id}>
             {i > 0 && <Separator className="my-2" />}
@@ -37,13 +47,17 @@ function DeviceRow({ device }: { device: Device }): JSX.Element {
   const lowBattery = device.battery_pct !== null && device.battery_pct < LOW_BATTERY_PCT;
 
   const dot = !device.online ? "bg-danger" : lowBattery ? "bg-warning" : "bg-success";
-  const status = !device.online
-    ? `${t("field.offline")} · ${t("field.lastSeen", { ago: timeAgo(device.last_seen, t) })}`
-    : lowBattery
-      ? t("field.batteryLow")
-      : device.kind === "valve"
-        ? `${t("field.online")} · ${t(device.valve_open ? "field.valveOpen" : "field.valveClosed")}`
-        : `${t("field.online")} · ${t("field.lastReading", { ago: timeAgo(device.last_seen, t) })}`;
+  const ago = device.last_seen === null ? null : timeAgo(device.last_seen, t);
+  const status =
+    ago === null
+      ? t("field.notSeenYet")
+      : !device.online
+        ? `${t("field.offline")} · ${t("field.lastSeen", { ago })}`
+        : lowBattery
+          ? t("field.batteryLow")
+          : device.kind === "valve"
+            ? `${t("field.online")} · ${t(device.valve_open ? "field.valveOpen" : "field.valveClosed")}`
+            : `${t("field.online")} · ${t("field.lastReading", { ago })}`;
 
   return (
     <View className="min-h-12 flex-row items-center gap-3">

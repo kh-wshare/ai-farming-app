@@ -8,7 +8,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use chrono::Utc;
-use farm_common::model::FieldState;
+use std::collections::HashMap;
+
+use farm_common::model::{FieldState, WakeEvent, WakeReason, manual_device_id, wake_shard};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -180,6 +182,99 @@ pub async fn update_field(
     Ok(Json(Field::new(details, state.as_ref())).into_response())
 }
 
+#[derive(Deserialize)]
+pub struct ManualReading {
+    /// Volumetric soil moisture, percent.
+    soil_moisture: f32,
+    /// When it was measured; now when left out.
+    #[serde(default)]
+    measured_at: Option<chrono::DateTime<Utc>>,
+}
+
+#[derive(Serialize)]
+struct ReadingStored {
+    field_id: Uuid,
+    soil_moisture: f32,
+    measured_at: chrono::DateTime<Utc>,
+}
+
+/// How old a hand-measured reading may be.
+const MANUAL_MAX_AGE: chrono::Duration = chrono::Duration::days(7);
+
+/// `POST /v1/fields/{field_id}/readings`: soil moisture measured by hand, for fields without a
+/// sensor (FR-03). Stored like a sensor reading (under [`manual_device_id`]), it becomes the
+/// field's moisture unless a newer reading exists, and wakes the field's loop for fresh advice.
+pub async fn add_reading(
+    State(app): State<AppState>,
+    user: AuthUser,
+    Path(field_id): Path<Uuid>,
+    body: Result<Json<ManualReading>, JsonRejection>,
+) -> Result<Response, ApiError> {
+    user.require(OWNERS)?;
+    let (state, _) = owned_field(&app, &user, field_id).await?;
+    let Json(req) = body?;
+    let now = Utc::now();
+    let measured_at = check_reading(req.soil_moisture, req.measured_at, now).map_err(invalid)?;
+
+    let metrics = HashMap::from([("soil_moisture".to_owned(), req.soil_moisture)]);
+    app.store
+        .insert_reading(manual_device_id(field_id), measured_at, &metrics, None)
+        .await?;
+    if state.last_reading_at.is_none_or(|t| measured_at > t) {
+        app.store
+            .update_field_observed(field_id, req.soil_moisture, measured_at)
+            .await?;
+    }
+    if let Some(nats) = &app.nats {
+        let wake = WakeEvent {
+            field_id,
+            reason: WakeReason::Data,
+            ts: now,
+        };
+        // The loop's 15-minute timer picks the reading up anyway: a failed wake only delays it.
+        let sent = nats
+            .publish(
+                format!("wake.{}", wake_shard(field_id)),
+                serde_json::to_vec(&wake)
+                    .map_err(anyhow::Error::from)?
+                    .into(),
+            )
+            .await;
+        if let Err(e) = sent {
+            tracing::warn!(%field_id, error = %e, "could not wake the field's loop");
+        }
+    }
+    Ok((
+        StatusCode::CREATED,
+        Json(ReadingStored {
+            field_id,
+            soil_moisture: req.soil_moisture,
+            measured_at,
+        }),
+    )
+        .into_response())
+}
+
+/// The reading's time, if the value and time are plausible: 0–100 %, not in the future (a minute
+/// of clock skew allowed) and at most 7 days old.
+fn check_reading(
+    moisture: f32,
+    measured_at: Option<chrono::DateTime<Utc>>,
+    now: chrono::DateTime<Utc>,
+) -> Result<chrono::DateTime<Utc>, String> {
+    if !(0.0..=100.0).contains(&moisture) {
+        return Err("soil_moisture must be a percentage, 0 to 100".into());
+    }
+    let at = measured_at.unwrap_or(now);
+    if at > now + chrono::Duration::minutes(1) {
+        return Err("measured_at is in the future".into());
+    }
+    if at < now - MANUAL_MAX_AGE {
+        return Err("measured_at is more than 7 days ago".into());
+    }
+    Ok(at)
+}
+
 pub async fn list_devices(
     State(app): State<AppState>,
     user: AuthUser,
@@ -250,4 +345,23 @@ pub async fn pair_device(
         reading_topic: format!("farm/{farm_id}/device/{}/reading", req.device_id),
     };
     Ok((status, Json(body)).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manual_readings_are_percentages_from_the_last_week() {
+        let now = Utc::now();
+        assert_eq!(check_reading(22.5, None, now), Ok(now));
+        let hour_ago = now - chrono::Duration::hours(1);
+        assert_eq!(check_reading(0.0, Some(hour_ago), now), Ok(hour_ago));
+        assert!(check_reading(100.0, Some(now + chrono::Duration::seconds(30)), now).is_ok());
+        for bad in [-1.0, 100.5, f32::NAN] {
+            assert!(check_reading(bad, None, now).is_err(), "{bad}");
+        }
+        assert!(check_reading(20.0, Some(now + chrono::Duration::minutes(5)), now).is_err());
+        assert!(check_reading(20.0, Some(now - chrono::Duration::days(8)), now).is_err());
+    }
 }

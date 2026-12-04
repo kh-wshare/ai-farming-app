@@ -2,6 +2,7 @@
 //
 // * the last feed farm-api sent, shown with its time when the server can't be reached;
 // * the last state of each field the farmer opened, shown the same way;
+// * the field list, so the Fields tab and a field's screen work offline too;
 // * an outbox of answers the farmer gave while offline, sent in order when the app reconnects.
 //   Only the latest answer to each decision is kept (outbox.ts).
 //
@@ -11,16 +12,19 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 
 import { ApiError, api, type FeedItem, type FieldState } from "./api";
 import { addToOutbox, type QueuedAction } from "./outbox";
+import type { FieldSummary } from "./sample-data";
 
 export type { QueuedAction } from "./outbox";
 
 export type SavedFeed = { items: FeedItem[]; saved_at: string };
 export type SavedField = { state: FieldState; saved_at: string };
+export type SavedFieldList = { fields: FieldSummary[]; saved_at: string };
 
 const feedKey = (farmerId: string) => `feed.${farmerId}`;
 const outboxKey = (farmerId: string) => `outbox.${farmerId}`;
 // One entry per farmer for all their fields, so sign-out deletes them with one key.
 const fieldsKey = (farmerId: string) => `fields.${farmerId}`;
+const fieldListKey = (farmerId: string) => `fieldList.${farmerId}`;
 
 async function read<T>(key: string): Promise<T | null> {
   try {
@@ -51,6 +55,22 @@ export const offline = {
     const saved = (await read<Record<string, SavedField>>(fieldsKey(farmerId))) ?? {};
     saved[state.field_id] = { state, saved_at: new Date().toISOString() };
     await write(fieldsKey(farmerId), saved);
+  },
+
+  savedFieldList: (farmerId: string) => read<SavedFieldList>(fieldListKey(farmerId)),
+  saveFieldList: (farmerId: string, fields: FieldSummary[]) =>
+    write(fieldListKey(farmerId), {
+      fields,
+      saved_at: new Date().toISOString(),
+    } satisfies SavedFieldList),
+  /** Adds or replaces one field, e.g. right after it was created. */
+  async rememberField(farmerId: string, field: FieldSummary): Promise<void> {
+    const saved = await offline.savedFieldList(farmerId);
+    const others = saved?.fields.filter((f) => f.field_id !== field.field_id) ?? [];
+    await write(fieldListKey(farmerId), {
+      fields: [...others, field],
+      saved_at: saved?.saved_at ?? new Date().toISOString(),
+    } satisfies SavedFieldList);
   },
 
   outbox: async (farmerId: string) => (await read<QueuedAction[]>(outboxKey(farmerId))) ?? [],
@@ -89,7 +109,10 @@ export const offline = {
 
   /** Deletes everything kept for this farmer. Called on sign-out. */
   clear: (farmerId: string) =>
-    AsyncStorage.multiRemove([feedKey(farmerId), outboxKey(farmerId), fieldsKey(farmerId)]).catch(
-      () => undefined
-    ),
+    AsyncStorage.multiRemove([
+      feedKey(farmerId),
+      outboxKey(farmerId),
+      fieldsKey(farmerId),
+      fieldListKey(farmerId),
+    ]).catch(() => undefined),
 };

@@ -36,11 +36,16 @@ pub struct AppState {
     pub store: Store,
     pub auth: Arc<Auth>,
     pub farms: FarmStore,
+    /// Wakes a field's loop after a manual reading. `None` in route tests.
+    pub nats: Option<async_nats::Client>,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cfg = Config::from_env(Uses::default())?;
+    let cfg = Config::from_env(Uses {
+        mqtt: false,
+        nats: true,
+    })?;
     let auth_cfg = AuthConfig::from_env()?;
     telemetry::init("farm-api", cfg.metrics_addr)?;
     let store = Store::connect(&cfg).await?;
@@ -51,11 +56,13 @@ async fn main() -> Result<()> {
     };
     let auth = Auth::new(&auth_cfg, sms, &store, cfg.db_timeout).await?;
     let farms = FarmStore::prepare(store.session().clone(), cfg.db_timeout).await?;
+    let nats = farm_common::messaging::connect_nats(&cfg).await?;
 
     let app = router(AppState {
         store,
         auth: Arc::new(auth),
         farms,
+        nats: Some(nats),
     });
     let addr: SocketAddr = cfg.http_addr;
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -88,6 +95,10 @@ fn router(state: AppState) -> Router {
             get(farms::routes::list_fields).post(farms::routes::create_field),
         )
         .route("/v1/fields/{field_id}", patch(farms::routes::update_field))
+        .route(
+            "/v1/fields/{field_id}/readings",
+            post(farms::routes::add_reading),
+        )
         .route(
             "/v1/fields/{field_id}/devices",
             get(farms::routes::list_devices).post(farms::routes::pair_device),
@@ -194,6 +205,7 @@ mod tests {
             store,
             auth: Arc::new(auth),
             farms,
+            nats: None,
         };
         let raw = SessionBuilder::new()
             .known_nodes(&cfg.scylla_nodes)
@@ -974,6 +986,109 @@ mod tests {
             [lon, lat + dlat],
             [lon, lat]
         ])
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ScyllaDB with the schema applied: run `make it`"]
+    async fn stores_manual_readings_for_the_fields_owner() {
+        let (app, state, _raw) = app().await;
+        let owner_id = Uuid::new_v4();
+        let owner = token(&state, owner_id, Role::Farmer);
+        let (_, farm) = call(
+            &app,
+            "POST",
+            "/v1/farms",
+            Some(&owner),
+            Some(json!({ "name": "Farm" })),
+        )
+        .await;
+        let farm_id = farm["farm_id"].as_str().expect("farm_id");
+        let (status, field) = call(
+            &app,
+            "POST",
+            &format!("/v1/farms/{farm_id}/fields"),
+            Some(&owner),
+            Some(json!({ "name": "Plot", "crop": "rice", "boundary": hectare() })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{field}");
+        let field_id: Uuid = field["field_id"]
+            .as_str()
+            .expect("id")
+            .parse()
+            .expect("uuid");
+        let uri = format!("/v1/fields/{field_id}/readings");
+
+        let (status, body) = call(
+            &app,
+            "POST",
+            &uri,
+            Some(&owner),
+            Some(json!({ "soil_moisture": 21.5 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let fs = state
+            .store
+            .field_state(field_id)
+            .await
+            .expect("read")
+            .expect("state");
+        assert_eq!(fs.soil_moisture, Some(21.5));
+        let measured: chrono::DateTime<Utc> = body["measured_at"]
+            .as_str()
+            .expect("at")
+            .parse()
+            .expect("time");
+        let stored = state
+            .store
+            .readings_since(
+                farm_common::model::manual_device_id(field_id),
+                measured.date_naive(),
+                measured - chrono::Duration::seconds(1),
+            )
+            .await
+            .expect("readings");
+        assert_eq!(stored.len(), 1, "kept like a sensor reading");
+
+        // An older reading is stored but does not replace the newer one.
+        let earlier = (Utc::now() - chrono::Duration::hours(3)).to_rfc3339();
+        let (status, _) = call(
+            &app,
+            "POST",
+            &uri,
+            Some(&owner),
+            Some(json!({ "soil_moisture": 30.0, "measured_at": earlier })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let fs = state
+            .store
+            .field_state(field_id)
+            .await
+            .expect("read")
+            .expect("state");
+        assert_eq!(fs.soil_moisture, Some(21.5));
+
+        let (status, body) = call(
+            &app,
+            "POST",
+            &uri,
+            Some(&owner),
+            Some(json!({ "soil_moisture": 140 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        let stranger = token(&state, Uuid::new_v4(), Role::Farmer);
+        let (status, _) = call(
+            &app,
+            "POST",
+            &uri,
+            Some(&stranger),
+            Some(json!({ "soil_moisture": 20 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

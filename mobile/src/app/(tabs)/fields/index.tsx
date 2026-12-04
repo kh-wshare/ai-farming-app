@@ -1,25 +1,38 @@
-// Fields tab: every field with its soil moisture. The list is sample data until farm-api serves
-// GET /v1/farms/{farm_id}/fields.
+// Fields tab: every field with its soil moisture, and the way to add one (FR-02).
 import { useRouter } from "expo-router";
-import { Typography } from "heroui-native";
+import { Button, Spinner, Typography } from "heroui-native";
 import type { JSX } from "react";
-import { ScrollView } from "react-native";
+import { ScrollView, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 
 import { FieldsCard } from "@/components/home/fields-card";
+import { OfflineBanner } from "@/components/offline-banner";
 import { useI18n } from "@/lib/i18n";
-import { fieldHref } from "@/lib/routes";
-import { SAMPLE_FIELDS } from "@/lib/sample-data";
+import { fieldHref, NEW_FIELD_HREF } from "@/lib/routes";
+import { useFields } from "@/lib/use-fields";
 
 export default function FieldsTab(): JSX.Element {
   const router = useRouter();
   const { t } = useI18n();
+  const { fields, savedAt, failed } = useFields();
 
   return (
     <SafeAreaView className="flex-1 bg-background" edges={["top"]}>
       <ScrollView contentContainerClassName="gap-4 px-4 pb-8 pt-2">
-        <Typography.Heading type="h2">{t("home.yourFields")}</Typography.Heading>
-        <FieldsCard fields={SAMPLE_FIELDS} onOpen={(id) => router.push(fieldHref(id))} />
+        <View className="flex-row items-center justify-between gap-3">
+          <Typography.Heading type="h2">{t("home.yourFields")}</Typography.Heading>
+          <Button size="sm" onPress={() => router.push(NEW_FIELD_HREF)}>
+            <Button.Label>{t("setup.addField")}</Button.Label>
+          </Button>
+        </View>
+        {savedAt && <OfflineBanner savedAt={savedAt} />}
+        {fields === null ? (
+          <Spinner />
+        ) : failed ? (
+          <Typography.Paragraph color="muted">{t("setup.listFailed")}</Typography.Paragraph>
+        ) : (
+          <FieldsCard fields={fields} onOpen={(id) => router.push(fieldHref(id))} />
+        )}
       </ScrollView>
     </SafeAreaView>
   );

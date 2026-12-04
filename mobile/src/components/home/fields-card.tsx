@@ -25,27 +25,44 @@ export function FieldsCard({ fields, onOpen }: Props): JSX.Element {
   return (
     <Card>
       <Card.Body>
+        {fields.length === 0 && (
+          <Typography.Paragraph color="muted">{t("setup.noFields")}</Typography.Paragraph>
+        )}
         {fields.map((field, i) => {
-          const tone = moistureTone(field);
-          const pct = Math.max(0, Math.min(100, field.soil_moisture_pct));
+          const pct =
+            field.soil_moisture_pct === null
+              ? null
+              : Math.max(0, Math.min(100, field.soil_moisture_pct));
+          const tone =
+            pct === null
+              ? null
+              : moistureTone({ soil_moisture_pct: pct, target_min_pct: field.target_min_pct });
           return (
             <Fragment key={field.field_id}>
               {i > 0 && <Separator className="my-4" />}
               <Pressable
                 onPress={() => onOpen(field.field_id)}
                 accessibilityRole="button"
-                accessibilityLabel={`${field.name}, ${t("home.moisture", { percent: pct })}`}
+                accessibilityLabel={`${field.name}, ${
+                  pct === null ? t("home.noReading") : t("home.moisture", { percent: pct })
+                }`}
                 className="gap-2"
               >
                 <View className="flex-row items-center justify-between gap-3">
                   <Typography type="h6" className="flex-1" truncate>
                     {field.name}
                   </Typography>
-                  <Typography weight="semibold" className={MOISTURE_TEXT[tone]}>
-                    {`${pct}%`}
-                  </Typography>
+                  {pct === null || tone === null ? (
+                    <Typography.Paragraph type="body-sm" color="muted">
+                      {t("home.noReading")}
+                    </Typography.Paragraph>
+                  ) : (
+                    <Typography weight="semibold" className={MOISTURE_TEXT[tone]}>
+                      {`${pct}%`}
+                    </Typography>
+                  )}
                 </View>
-                <ProgressBar value={pct} tone={tone} />
+                {pct !== null && tone !== null && <ProgressBar value={pct} tone={tone} />}
                 <Typography.Paragraph type="body-sm" color="muted">
                   {`${field.crop} · ${field.stage} · ${field.area_ha.toLocaleString(locale)} ha`}
                 </Typography.Paragraph>

@@ -64,6 +64,57 @@ export type FieldState = {
   thresholds: Record<string, number>;
 };
 
+export type Farm = { farm_id: string; name: string };
+
+/** `[longitude, latitude]` in degrees (GeoJSON order). */
+export type LonLat = [number, number];
+
+/** A field as `/v1/farms/{farm_id}/fields` lists it: its details and current state. */
+export type Field = {
+  field_id: string;
+  farm_id: string;
+  name: string;
+  crop: string;
+  variety: string | null;
+  planting_date: string | null;
+  soil_type: string | null;
+  area_ha: number;
+  boundary: LonLat[];
+  stage: string;
+  soil_moisture: number | null;
+  last_reading_at: string | null;
+  thresholds: Record<string, number>;
+  automation_enabled: boolean;
+  auto_threshold: number;
+  max_litres_day: number;
+};
+
+export type NewField = {
+  name: string;
+  crop: string;
+  planting_date?: string;
+  /** Walked corners. farm-api closes the ring and works out the area. */
+  boundary: LonLat[];
+};
+
+/** A paired sensor or valve (`GET /v1/fields/{id}/devices`). */
+export type ApiDevice = {
+  device_id: string;
+  kind: "soil" | "valve" | "weather";
+  last_seen: string | null;
+  /** Percent, from the device's last reading. */
+  battery: number | null;
+  firmware: string | null;
+};
+
+/** Pairing answer. `device_key` is shown only this once; pairing again issues a new one. */
+export type Paired = {
+  device_id: string;
+  kind: ApiDevice["kind"];
+  device_key: string;
+  reading_topic: string;
+};
+
 /** An answer from farm-api with an error body (`{"error": {"code", "message"}}`). */
 export class ApiError extends Error {
   constructor(
@@ -187,6 +238,36 @@ export const api = {
 
   removePushToken: (token: string) =>
     request<void>("DELETE", `/v1/push-tokens/${encodeURIComponent(token)}`),
+
+  // ---- Farms, fields and devices (FR-02, FR-03) ----
+
+  farms: () => request<{ items: Farm[] }>("GET", "/v1/farms"),
+
+  createFarm: (name: string, idempotencyKey?: string) =>
+    request<Farm>("POST", "/v1/farms", { name }, idempotencyKey),
+
+  fields: (farmId: string) =>
+    request<{ items: Field[] }>("GET", `/v1/farms/${encodeURIComponent(farmId)}/fields`),
+
+  /** The same Idempotency-Key always gives the same field, so a retried save adds it once. */
+  createField: (farmId: string, field: NewField, idempotencyKey: string) =>
+    request<Field>("POST", `/v1/farms/${encodeURIComponent(farmId)}/fields`, field, idempotencyKey),
+
+  devices: (fieldId: string) =>
+    request<{ items: ApiDevice[] }>("GET", `/v1/fields/${encodeURIComponent(fieldId)}/devices`),
+
+  /** 409 `device_taken` when the device is paired with someone else's field. */
+  pairDevice: (fieldId: string, deviceId: string, kind: ApiDevice["kind"]) =>
+    request<Paired>("POST", `/v1/fields/${encodeURIComponent(fieldId)}/devices`, {
+      device_id: deviceId,
+      kind,
+    }),
+
+  /** A soil moisture reading taken by hand, for a field without a sensor. */
+  addReading: (fieldId: string, soilMoisture: number) =>
+    request<unknown>("POST", `/v1/fields/${encodeURIComponent(fieldId)}/readings`, {
+      soil_moisture: soilMoisture,
+    }),
 
   /** FR-14. TODO: the spec streams the answer as Server-Sent Events; farm-api has no route yet. */
   ask: (message: string) => request<AssistantReply>("POST", "/v1/assistant/messages", { message }),
