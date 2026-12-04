@@ -10,6 +10,7 @@ mod error;
 mod farms;
 mod http_metrics;
 mod push_tokens;
+mod weather;
 
 use std::{net::SocketAddr, sync::Arc};
 
@@ -81,6 +82,7 @@ fn router(state: AppState) -> Router {
         .route_layer(middleware::from_fn(http_metrics::track));
     let signed_in = Router::new()
         .route("/v1/fields/{field_id}/state", get(field_state))
+        .route("/v1/fields/{field_id}/weather", get(weather::field_weather))
         .route("/v1/feed", get(feed))
         .route("/v1/decisions/{decision_id}", get(decisions::detail))
         .route(
@@ -171,7 +173,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode, header};
     use chrono::Utc;
-    use farm_common::{OtpDelivery, Secret, db::DecisionRecord};
+    use farm_common::{OtpDelivery, Secret, db::DecisionRecord, model::ForecastHour};
     use http_body_util::BodyExt;
     use scylla::client::{session::Session, session_builder::SessionBuilder};
     use scylla::value::CqlTimeuuid;
@@ -290,6 +292,66 @@ mod tests {
             .await
             .expect("put code");
         assert!(stored, "code stored");
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ScyllaDB with the schema applied: run `make it`"]
+    async fn serves_a_fields_weather_from_its_cells_forecast() {
+        let (app, state, raw) = app().await;
+        let (field_id, bare_id, farmer_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let cell = format!("it-{}", Uuid::new_v4());
+        for (id, grid_cell) in [(field_id, Some(cell.as_str())), (bare_id, None)] {
+            raw.query_unpaged(
+                "INSERT INTO field_state (field_id, farm_id, farmer_id, crop, stage, grid_cell) \
+                 VALUES (?, ?, ?, 'rice', 'heading', ?)",
+                (id, Uuid::new_v4(), farmer_id, grid_cell),
+            )
+            .await
+            .expect("insert field_state");
+        }
+        let now = Utc::now();
+        let start = now - chrono::Duration::seconds(now.timestamp() % 3600);
+        let hours: Vec<ForecastHour> = (0..48)
+            .map(|i| ForecastHour {
+                hour: start + chrono::Duration::hours(i),
+                rain_mm: if i == 30 { 3.0 } else { 0.0 },
+                temp_c: 31.2,
+                humidity: 64.0,
+                wind_kmh: 9.0,
+                weather_code: Some(if i == 30 { 61 } else { 2 }),
+            })
+            .collect();
+        state
+            .store
+            .write_forecast(&cell, now, &hours)
+            .await
+            .expect("write forecast");
+        let farmer = token(&state, farmer_id, Role::Farmer);
+
+        let uri = format!("/v1/fields/{field_id}/weather");
+        let (status, body) = call(&app, "GET", &uri, Some(&farmer), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["temp_c"], 31);
+        assert_eq!(body["condition"], "partly_cloudy");
+        assert_eq!(body["humidity_pct"], 64);
+        assert_eq!(body["rain_in_hours"], 30);
+        assert_eq!(body["dry_days"], 1);
+
+        // A field with no grid cell has no forecast.
+        let bare = format!("/v1/fields/{bare_id}/weather");
+        let (status, body) = call(&app, "GET", &bare, Some(&farmer), None).await;
+        assert_eq!(
+            (status, &body["error"]["code"]),
+            (StatusCode::NOT_FOUND, &json!("no_forecast"))
+        );
+
+        // Someone else's field looks the same as a missing one.
+        let stranger = token(&state, Uuid::new_v4(), Role::Farmer);
+        let (status, body) = call(&app, "GET", &uri, Some(&stranger), None).await;
+        assert_eq!(
+            (status, &body["error"]["code"]),
+            (StatusCode::NOT_FOUND, &json!("not_found"))
+        );
     }
 
     #[tokio::test]

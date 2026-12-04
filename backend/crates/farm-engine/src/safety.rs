@@ -184,6 +184,7 @@ mod tests {
                 temp_c: 25.0,
                 humidity: 70.0,
                 wind_kmh: 5.0,
+                weather_code: None,
             })
             .collect();
         let v = Guard::default().check(&state(now), &wet, &irrigate(1200.0, 0.92), 0.0, now);

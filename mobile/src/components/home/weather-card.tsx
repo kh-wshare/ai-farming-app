@@ -5,6 +5,7 @@ import { View } from "react-native";
 
 import { useI18n } from "@/lib/i18n";
 import type { Weather, WeatherCondition } from "@/lib/sample-data";
+import { rainOutlook } from "@/lib/weather";
 
 const ICONS: Record<WeatherCondition, ComponentProps<typeof Ionicons>["name"]> = {
   clear: "sunny-outline",
@@ -18,10 +19,7 @@ const ICONS: Record<WeatherCondition, ComponentProps<typeof Ionicons>["name"]> =
 export function WeatherCard({ weather }: { weather: Weather }): JSX.Element {
   const { t } = useI18n();
   const iconColor = useThemeColor("warning-soft-foreground");
-  const outlook =
-    weather.dry_days > 0
-      ? t("weather.noRainDays", { days: weather.dry_days })
-      : t("weather.rainIn", { hours: weather.rain_in_hours ?? 0 });
+  const outlook = rainOutlook(weather);
 
   return (
     <Card>
@@ -34,7 +32,7 @@ export function WeatherCard({ weather }: { weather: Weather }): JSX.Element {
             {`${weather.temp_c}°C · ${t(`weather.${weather.condition}`)}`}
           </Typography>
           <Typography.Paragraph type="body-sm" color="muted">
-            {outlook}
+            {t(outlook.key, outlook.params)}
           </Typography.Paragraph>
         </View>
         <View className="items-end">

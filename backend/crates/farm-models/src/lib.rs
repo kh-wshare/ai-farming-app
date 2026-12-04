@@ -130,6 +130,7 @@ mod tests {
                 temp_c: 31.0,
                 humidity: 70.0,
                 wind_kmh: 9.0,
+                weather_code: None,
             })
             .collect()
     }

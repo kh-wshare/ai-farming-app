@@ -439,6 +439,7 @@ mod tests {
                 temp_c: 30.0,
                 humidity: 70.0,
                 wind_kmh: 5.0,
+                weather_code: None,
             })
             .collect();
         let up = upcoming(hours, now);
@@ -513,6 +514,7 @@ mod tests {
                     temp_c: 31.0,
                     humidity: 60.0,
                     wind_kmh: 6.0,
+                    weather_code: None,
                 })
                 .collect();
             let now = Utc::now();

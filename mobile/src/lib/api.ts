@@ -1,4 +1,5 @@
 // Thin client for farm-api (tech spec §6.2).
+import type { Weather } from "./sample-data";
 import type { SessionRefresher } from "./session-refresh";
 
 // Set EXPO_PUBLIC_API_URL to your machine's LAN address so a phone on the same Wi-Fi can reach it.
@@ -81,6 +82,13 @@ export type AssistantReply = {
 };
 
 /** `GET /v1/fields/{field_id}/state` (farm_common::FieldState). */
+/** `GET /v1/fields/{id}/weather`: the card's weather plus when the forecast was pulled. */
+export type WeatherView = Weather & {
+  forecast_at: string;
+  /** The forecast hour shown. */
+  hour: string;
+};
+
 export type FieldState = {
   field_id: string;
   farmer_id: string | null;
@@ -313,6 +321,11 @@ export const api = {
 
   fieldState: (fieldId: string) =>
     request<FieldState>("GET", `/v1/fields/${encodeURIComponent(fieldId)}/state`),
+
+  /** FR-05. The hour in progress and the rain outlook from the field's forecast. A 404 with
+   * code `no_forecast` when there is none yet. */
+  fieldWeather: (fieldId: string) =>
+    request<WeatherView>("GET", `/v1/fields/${encodeURIComponent(fieldId)}/weather`),
 
   /** FR-10. Rejecting or snoozing the field's latest advice holds it back for a while. */
   feedback: (
