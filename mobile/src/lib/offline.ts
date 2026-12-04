@@ -10,7 +10,7 @@
 // secret, but it is the farmer's data, so sign-out deletes it (NFR-11).
 import AsyncStorage from "@react-native-async-storage/async-storage";
 
-import { ApiError, api, type FeedItem, type FieldState } from "./api";
+import { api, type Farm, type FeedItem, type FieldState, isRefusal } from "./api";
 import { addToOutbox, type QueuedAction } from "./outbox";
 import type { FieldSummary } from "./sample-data";
 
@@ -18,13 +18,15 @@ export type { QueuedAction } from "./outbox";
 
 export type SavedFeed = { items: FeedItem[]; saved_at: string };
 export type SavedField = { state: FieldState; saved_at: string };
-export type SavedFieldList = { fields: FieldSummary[]; saved_at: string };
+export type SavedFieldList = { fields: FieldSummary[]; farms?: Farm[]; saved_at: string };
 
 const feedKey = (farmerId: string) => `feed.${farmerId}`;
 const outboxKey = (farmerId: string) => `outbox.${farmerId}`;
 // One entry per farmer for all their fields, so sign-out deletes them with one key.
 const fieldsKey = (farmerId: string) => `fields.${farmerId}`;
 const fieldListKey = (farmerId: string) => `fieldList.${farmerId}`;
+// The farm picked on the Fields tab, for a farmer with more than one.
+const farmKey = (farmerId: string) => `farm.${farmerId}`;
 
 async function read<T>(key: string): Promise<T | null> {
   try {
@@ -58,9 +60,10 @@ export const offline = {
   },
 
   savedFieldList: (farmerId: string) => read<SavedFieldList>(fieldListKey(farmerId)),
-  saveFieldList: (farmerId: string, fields: FieldSummary[]) =>
+  saveFieldList: (farmerId: string, fields: FieldSummary[], farms: Farm[]) =>
     write(fieldListKey(farmerId), {
       fields,
+      farms,
       saved_at: new Date().toISOString(),
     } satisfies SavedFieldList),
   /** Adds or replaces one field, e.g. right after it was created. */
@@ -69,9 +72,17 @@ export const offline = {
     const others = saved?.fields.filter((f) => f.field_id !== field.field_id) ?? [];
     await write(fieldListKey(farmerId), {
       fields: [...others, field],
+      farms: saved?.farms,
       saved_at: saved?.saved_at ?? new Date().toISOString(),
     } satisfies SavedFieldList);
   },
+
+  /** The farm picked on the Fields tab; null for all farms. */
+  selectedFarm: (farmerId: string) => read<string>(farmKey(farmerId)),
+  selectFarm: (farmerId: string, farmId: string | null) =>
+    farmId === null
+      ? AsyncStorage.removeItem(farmKey(farmerId)).catch(() => undefined)
+      : write(farmKey(farmerId), farmId),
 
   outbox: async (farmerId: string) => (await read<QueuedAction[]>(outboxKey(farmerId))) ?? [],
   async enqueue(farmerId: string, action: QueuedAction): Promise<QueuedAction[]> {
@@ -92,13 +103,7 @@ export const offline = {
       try {
         await api.feedback(q.decision_id, q.action, { note: q.note, idempotencyKey: q.id });
       } catch (e) {
-        const refused =
-          e instanceof ApiError &&
-          e.status >= 400 &&
-          e.status < 500 &&
-          e.status !== 408 &&
-          e.status !== 429;
-        if (!refused) break;
+        if (!isRefusal(e)) break;
       }
       sent += 1;
     }
@@ -114,5 +119,6 @@ export const offline = {
       outboxKey(farmerId),
       fieldsKey(farmerId),
       fieldListKey(farmerId),
+      farmKey(farmerId),
     ]).catch(() => undefined),
 };

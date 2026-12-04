@@ -38,7 +38,7 @@ function formatCountdown(secs: number): string {
 
 export default function SignInScreen(): JSX.Element {
   const { t } = useI18n();
-  const { requestCode, verifyCode } = useAuth();
+  const { requestCode, verifyCode, expired } = useAuth();
   const [national, setNational] = useState("");
   const [phone, setPhone] = useState<string | null>(null); // E.164, set once a code was sent
   const [code, setCode] = useState("");
@@ -115,6 +115,16 @@ export default function SignInScreen(): JSX.Element {
             {t("signIn.tagline")}
           </Typography.Paragraph>
         </View>
+
+        {expired && (
+          <Typography.Paragraph
+            align="center"
+            className="mt-6 text-warning-soft-foreground"
+            accessibilityLiveRegion="polite"
+          >
+            {t("signIn.expired")}
+          </Typography.Paragraph>
+        )}
 
         <Card className="mt-8">
           <Card.Body className="gap-5">
