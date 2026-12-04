@@ -10,7 +10,7 @@ use anyhow::Result;
 use chrono::Utc;
 use farm_common::{Config, Store, Uses};
 use farm_notify::{
-    BoxFuture, Delivery, Limits, Notification, PushOutcome, PushSender, Router, Severity,
+    BoxFuture, Delivery, Kind, Limits, Notification, PushOutcome, PushSender, Router, Severity,
     SmsOutcome, SmsSender,
 };
 use uuid::Uuid;
@@ -106,6 +106,8 @@ async fn farmer(store: &Store, synced_hours_ago: i64, tokens: &[&str]) -> Uuid {
 fn note(farmer_id: Uuid, severity: Severity) -> Notification {
     Notification {
         farmer_id,
+        kind: Kind::Advice,
+        field_id: None,
         title: "Water now: 1100 L".into(),
         body: "Soil is dry".into(),
         severity,
@@ -134,6 +136,20 @@ async fn delivers_by_push_and_falls_back_to_sms() {
             .expect("count"),
         1
     );
+    let alerts = store.alerts(active, 20, Utc::now()).await.expect("alerts");
+    assert_eq!(alerts.len(), 1);
+    let a = &alerts[0];
+    assert_eq!(
+        (
+            a.kind.as_str(),
+            a.severity.as_str(),
+            a.title.as_str(),
+            a.body.as_str()
+        ),
+        ("advice", "normal", "Water now: 1100 L", "Soil is dry")
+    );
+    assert_eq!(a.channels, ["push"]);
+    assert!((Utc::now() - a.sent_at).num_seconds() < 10);
 
     // Not synced for 7 hours: SMS too.
     let away = farmer(&store, 7, &["tok-b"]).await;

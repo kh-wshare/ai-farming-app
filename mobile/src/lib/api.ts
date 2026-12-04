@@ -89,6 +89,20 @@ export type WeatherView = Weather & {
   hour: string;
 };
 
+/** `GET /v1/alerts`: a notification sent to the farmer (FR-12). */
+export type Alert = {
+  alert_id: string;
+  sent_at: string;
+  /** `advice` or `valve`; empty on notifications sent before the server recorded it. */
+  kind: string;
+  field_id?: string;
+  severity: "normal" | "severe";
+  title: string;
+  body: string;
+  /** `push` and/or `sms`. */
+  channels: string[];
+};
+
 export type FieldState = {
   field_id: string;
   farmer_id: string | null;
@@ -318,6 +332,9 @@ export const api = {
       "GET",
       `/v1/fields/${encodeURIComponent(fieldId)}/decisions?limit=${limit}`
     ),
+
+  /** FR-12. Notifications sent in the last week, newest first. */
+  alerts: (limit = 30) => request<{ items: Alert[] }>("GET", `/v1/alerts?limit=${limit}`),
 
   fieldState: (fieldId: string) =>
     request<FieldState>("GET", `/v1/fields/${encodeURIComponent(fieldId)}/state`),

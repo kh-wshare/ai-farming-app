@@ -74,6 +74,7 @@ struct Statements {
     update_last_sync: PreparedStatement,
     count_notifications: PreparedStatement,
     insert_notification: PreparedStatement,
+    get_notifications: PreparedStatement,
 }
 
 /// How to reach a user (FR-12).
@@ -103,6 +104,41 @@ pub fn clip(s: &str, max: usize) -> Cow<'_, str> {
         }
     }
 }
+
+/// A notification as farm-notify delivered it (`record_notification`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SentNotification<'a> {
+    pub farmer_id: Uuid,
+    /// `advice` or `valve`.
+    pub kind: &'a str,
+    pub field_id: Option<Uuid>,
+    /// `normal` or `severe`.
+    pub severity: &'a str,
+    pub title: &'a str,
+    pub body: &'a str,
+    /// `push`, `sms` or `push,sms`.
+    pub channels: &'a str,
+}
+
+/// A delivered notification in the farmer's Alerts list (FR-12).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Alert {
+    /// Timeuuid, unique per notification.
+    pub alert_id: Uuid,
+    pub sent_at: DateTime<Utc>,
+    /// `advice` or `valve`; empty on notifications sent before V011.
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field_id: Option<Uuid>,
+    pub severity: String,
+    pub title: String,
+    pub body: String,
+    /// How it reached the farmer: `push` and/or `sms`.
+    pub channels: Vec<String>,
+}
+
+/// How many days of notifications the Alerts list reaches back (they are kept 30).
+pub const ALERT_DAYS: i64 = 7;
 
 /// One item in a farmer's recommendations feed.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -392,8 +428,11 @@ impl Store {
                 "SELECT COUNT(*) FROM notifications_by_farmer WHERE farmer_id = ? AND day = ? \
                  AND sent_at > maxTimeuuid(?)").await?,
             insert_notification: prepare(&session, t, Consistency::LocalQuorum, true,
-                "INSERT INTO notifications_by_farmer (farmer_id, day, sent_at, channels, severity, title) \
-                 VALUES (?, ?, ?, ?, ?, ?)").await?,
+                "INSERT INTO notifications_by_farmer (farmer_id, day, sent_at, channels, severity, title, \
+                 kind, field_id, body) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").await?,
+            get_notifications: prepare(&session, t, Consistency::LocalOne, true,
+                "SELECT sent_at, channels, severity, title, kind, field_id, body \
+                 FROM notifications_by_farmer WHERE farmer_id = ? AND day = ? LIMIT ?").await?,
         };
 
         tracing::info!(nodes = ?cfg.scylla_nodes, keyspace = %cfg.scylla_keyspace, "connected to ScyllaDB");
@@ -1011,28 +1050,79 @@ impl Store {
         Ok(u32::try_from(total).unwrap_or(u32::MAX))
     }
 
-    /// Records a delivered notification: what the rate limit counts.
+    /// Records a delivered notification: what the rate limit counts and the Alerts list shows.
     pub async fn record_notification(
         &self,
-        farmer_id: Uuid,
+        n: &SentNotification<'_>,
         at: DateTime<Utc>,
-        channels: &str,
-        severity: &str,
-        title: &str,
     ) -> Result<()> {
         self.exec(
             &self.q.insert_notification,
             (
-                farmer_id,
+                n.farmer_id,
                 at.date_naive(),
                 CqlTimeuuid::from(new_timeuuid()),
-                channels,
-                severity,
-                title,
+                n.channels,
+                n.severity,
+                n.title,
+                n.kind,
+                n.field_id,
+                n.body,
             ),
         )
         .await?;
         Ok(())
+    }
+
+    /// The farmer's notifications of the last [`ALERT_DAYS`] days, newest first, at most
+    /// `limit`. Reads one day's partition at a time and stops once it has enough.
+    pub async fn alerts(
+        &self,
+        farmer_id: Uuid,
+        limit: i32,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<Alert>> {
+        type Row = (
+            CqlTimeuuid,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<Uuid>,
+            Option<String>,
+        );
+        let mut out = Vec::new();
+        for days_ago in 0..ALERT_DAYS {
+            let left = limit - out.len() as i32;
+            if left <= 0 {
+                break;
+            }
+            let day = (now - chrono::Duration::days(days_ago)).date_naive();
+            let rows = self
+                .exec(&self.q.get_notifications, (farmer_id, day, left))
+                .await?
+                .into_rows_result()?;
+            for r in rows.rows::<Row>()? {
+                let (id, channels, severity, title, kind, field_id, body) = r?;
+                let alert_id = Uuid::from(id);
+                out.push(Alert {
+                    alert_id,
+                    sent_at: timeuuid_time(alert_id).unwrap_or(now),
+                    kind: kind.unwrap_or_default(),
+                    field_id,
+                    severity: severity.unwrap_or_else(|| "normal".into()),
+                    title: title.unwrap_or_default(),
+                    body: body.unwrap_or_default(),
+                    channels: channels
+                        .unwrap_or_default()
+                        .split(',')
+                        .filter(|c| !c.is_empty())
+                        .map(str::to_owned)
+                        .collect(),
+                });
+            }
+        }
+        Ok(out)
     }
 
     /// The farmer's decision `decision_id`, from their feed and the decision log. `None` for

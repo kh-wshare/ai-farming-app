@@ -410,3 +410,53 @@ async fn a_push_token_belongs_to_the_last_user_who_registered_it() {
     assert!(tokens(second).await.is_empty());
     assert_eq!(store.push_token_owner(&phone).await.expect("owner"), None);
 }
+
+#[tokio::test]
+#[ignore = "needs ScyllaDB with the schema applied: run `make it`"]
+async fn alerts_are_newest_first_across_days_and_limited() {
+    use farm_common::db::SentNotification;
+
+    let (store, _raw) = connect().await;
+    let (farmer_id, field_id) = (Uuid::new_v4(), Uuid::new_v4());
+    let now = Utc::now();
+    let note = |title: &'static str, kind: &'static str| SentNotification {
+        farmer_id,
+        kind,
+        field_id: Some(field_id),
+        severity: if kind == "valve" { "severe" } else { "normal" },
+        title,
+        body: "body",
+        channels: "push,sms",
+    };
+    // Written now (the timeuuid is the write time); filed under today and two days ago.
+    store
+        .record_notification(&note("two days ago", "advice"), now - Duration::days(2))
+        .await
+        .expect("record");
+    store
+        .record_notification(&note("today, first", "advice"), now)
+        .await
+        .expect("record");
+    store
+        .record_notification(&note("today, valve", "valve"), now)
+        .await
+        .expect("record");
+
+    let alerts = store.alerts(farmer_id, 20, now).await.expect("alerts");
+    let titles: Vec<&str> = alerts.iter().map(|a| a.title.as_str()).collect();
+    assert_eq!(titles, ["today, valve", "today, first", "two days ago"]);
+    assert_eq!(alerts[0].kind, "valve");
+    assert_eq!(alerts[0].field_id, Some(field_id));
+    assert_eq!(alerts[0].channels, ["push", "sms"]);
+
+    let two = store.alerts(farmer_id, 2, now).await.expect("alerts");
+    assert_eq!(two.len(), 2, "limited");
+    assert!(
+        store
+            .alerts(farmer_id, 20, now + Duration::days(10))
+            .await
+            .expect("alerts")
+            .is_empty(),
+        "older than a week"
+    );
+}

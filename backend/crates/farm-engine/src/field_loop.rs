@@ -17,7 +17,7 @@ use farm_common::{
     model::{FieldState, ForecastHour, Proposal, WakeReason},
 };
 use farm_models::{Decide, DecisionInput};
-use farm_notify::{Notification, Notifier, Severity};
+use farm_notify::{Kind, Notification, Notifier, Severity};
 use tokio::sync::{Semaphore, mpsc};
 use uuid::Uuid;
 
@@ -321,6 +321,8 @@ async fn iterate(field_id: Uuid, reason: WakeReason, memory: &mut Memory, ctx: &
         ctx.notifier
             .send(Notification {
                 farmer_id,
+                kind: Kind::Advice,
+                field_id: Some(field_id),
                 title,
                 body: reason_text,
                 severity: Severity::Normal,
