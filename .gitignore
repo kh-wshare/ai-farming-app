@@ -17,6 +17,8 @@ mobile/android/
 !.env.example
 *.pem
 *.key
+# Throwaway RSA key for farm-notify's FCM signing tests (include_str!); not a real credential.
+!backend/crates/farm-notify/tests/fixtures/*.pem
 
 # OS / editors
 .DS_Store
