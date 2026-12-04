@@ -244,10 +244,19 @@ pub struct MoisturePoint {
     pct: f32,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, PartialEq, Serialize)]
 struct Target {
     low: f32,
     high: f32,
+}
+
+/// The target band a decision logged in its inputs (`target_low`, `target_high`).
+fn logged_target(inputs: Option<&str>) -> Option<Target> {
+    let v: serde_json::Value = serde_json::from_str(inputs?).ok()?;
+    Some(Target {
+        low: v.get("target_low")?.as_f64()? as f32,
+        high: v.get("target_high")?.as_f64()? as f32,
+    })
 }
 
 #[derive(Serialize)]
@@ -340,10 +349,14 @@ pub async fn detail(
         app.store.field_state(d.field_id),
         moisture_24h(&app, d.field_id, end),
     )?;
-    let target = state.and_then(|s| {
-        Some(Target {
-            low: *s.thresholds.get("moisture_low")?,
-            high: *s.thresholds.get("moisture_high")?,
+    // The band the rules aimed for when they decided; older decisions did not log it, so those
+    // fall back to the field's own thresholds.
+    let target = logged_target(d.log.inputs.as_deref()).or_else(|| {
+        state.and_then(|s| {
+            Some(Target {
+                low: *s.thresholds.get("moisture_low")?,
+                high: *s.thresholds.get("moisture_high")?,
+            })
         })
     });
     Ok(Json(DecisionDetail {
@@ -397,6 +410,25 @@ pub async fn field_decisions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_target_band_comes_from_the_decision_inputs() {
+        let inputs = r#"{"stage":"tillering","target_low":25.0,"target_high":35.0}"#;
+        assert_eq!(
+            logged_target(Some(inputs)),
+            Some(Target {
+                low: 25.0,
+                high: 35.0
+            })
+        );
+        assert_eq!(
+            logged_target(Some(r#"{"area_ha":1.0}"#)),
+            None,
+            "older decisions"
+        );
+        assert_eq!(logged_target(Some("not json")), None);
+        assert_eq!(logged_target(None), None);
+    }
     use chrono::TimeZone;
 
     #[test]

@@ -156,13 +156,13 @@ async fn iterate(field_id: Uuid, reason: WakeReason, memory: &mut Memory, ctx: &
         return Ok(());
     };
     if memory.needs_layout(now) {
-        let area = async {
+        let profile = async {
             match state.farm_id {
-                Some(farm_id) => store.field_area(farm_id, field_id).await,
-                None => Ok(None),
+                Some(farm_id) => store.field_profile(farm_id, field_id).await,
+                None => Ok(Default::default()),
             }
         };
-        let (devices, area) = tokio::try_join!(store.field_devices(field_id), area)?;
+        let (devices, profile) = tokio::try_join!(store.field_devices(field_id), profile)?;
         let of_kind = |k: &str| {
             devices
                 .iter()
@@ -171,7 +171,7 @@ async fn iterate(field_id: Uuid, reason: WakeReason, memory: &mut Memory, ctx: &
                 .collect::<Vec<_>>()
         };
         let valve = of_kind("valve").into_iter().min();
-        memory.set_layout(of_kind("soil"), valve, area, now);
+        memory.set_layout(of_kind("soil"), valve, profile, now);
     }
 
     // Recall: new readings per device (Q4) and the cell's forecast (Q5), concurrently.
@@ -219,12 +219,17 @@ async fn iterate(field_id: Uuid, reason: WakeReason, memory: &mut Memory, ctx: &
     }
 
     // Decide.
-    let proposal = ctx.model.decide(&DecisionInput {
+    let input = DecisionInput {
         state: &state,
         moisture_recent: &moisture_recent,
         forecast: &forecast,
         area_ha: memory.area_ha,
-    });
+        planting_date: memory.planting_date,
+        soil_type: memory.soil_type.as_deref(),
+        today: now.date_naive(),
+    };
+    let proposal = ctx.model.decide(&input);
+    let band = input.target();
 
     // Guard.
     let verdict = ctx
@@ -268,12 +273,13 @@ async fn iterate(field_id: Uuid, reason: WakeReason, memory: &mut Memory, ctx: &
     };
     let (title, reason_text) = match &proposal {
         Proposal::Irrigate { litres, reason, .. } if automate => (
-            format!("Watering automatically: {litres:.0} L"),
+            format!("Watering automatically: {}", litres_label(*litres)),
             reason.clone(),
         ),
-        Proposal::Irrigate { litres, reason, .. } => {
-            (format!("Water now: {litres:.0} L"), reason.clone())
-        }
+        Proposal::Irrigate { litres, reason, .. } => (
+            format!("Water now: {}", litres_label(*litres)),
+            reason.clone(),
+        ),
         Proposal::Wait { reason, .. } => ("No watering needed".to_owned(), reason.clone()),
     };
     let inputs = serde_json::json!({
@@ -282,6 +288,10 @@ async fn iterate(field_id: Uuid, reason: WakeReason, memory: &mut Memory, ctx: &
         "rain_12h_mm": forecast.iter().take(12).map(|h| h.rain_mm).sum::<f32>(),
         "water_used_today": water_used_today,
         "area_ha": memory.area_ha,
+        // The band and stage the rules aimed for: the app shows them with the advice.
+        "stage": band.stage,
+        "target_low": band.low,
+        "target_high": band.high,
     });
     let record = DecisionRecord {
         field_id,
@@ -333,11 +343,31 @@ async fn iterate(field_id: Uuid, reason: WakeReason, memory: &mut Memory, ctx: &
     Ok(())
 }
 
+/// "850,000 L": whole litres with thousands separators, for the advice title.
+fn litres_label(litres: f32) -> String {
+    let digits = format!("{:.0}", litres.max(0.0));
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    format!("{out} L")
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::Duration;
 
     use super::*;
+
+    #[test]
+    fn litres_have_thousands_separators() {
+        assert_eq!(litres_label(850_000.0), "850,000 L");
+        assert_eq!(litres_label(1_250.0), "1,250 L");
+        assert_eq!(litres_label(100.0), "100 L");
+    }
 
     fn wake(reason: WakeReason) -> Wake {
         Wake {
@@ -484,7 +514,7 @@ mod tests {
             db.query_unpaged(
                 "INSERT INTO field_state (field_id, farm_id, farmer_id, crop, stage, grid_cell, \
                  automation_enabled, auto_threshold, max_litres_day, thresholds) \
-                 VALUES (?, ?, ?, 'rice', 'tillering', ?, ?, 0.85, 4000, {'moisture_low': 25.0})",
+                 VALUES (?, ?, ?, 'rice', 'tillering', ?, ?, 0.85, 1000000, {'moisture_low': 25.0})",
                 (field_id, farm_id, farmer_id, cell.as_str(), automation),
             )
             .await
@@ -614,8 +644,8 @@ mod tests {
         let feed = store.feed(farmer_id, 5).await.expect("feed");
         assert_eq!(feed.len(), 1);
         assert_eq!(
-            feed[0].title, "Water now: 1100 L",
-            "7 points × 80 L × 2 ha, rounded to 50 L"
+            feed[0].title, "Water now: 850,000 L",
+            "18% → 35% over rice's 200 mm tillering roots = 34 mm, / 0.8 efficiency, on 2 ha"
         );
 
         // Nothing new: an evaluation, not another decision.
@@ -703,7 +733,7 @@ mod tests {
         assert_eq!(feed.len(), 2, "given again");
         assert_eq!(
             (feed[0].title.as_str(), feed[0].status.as_str()),
-            ("Water now: 1100 L", "new")
+            ("Water now: 850,000 L", "new")
         );
         let state = store
             .field_state(field_id)
@@ -732,7 +762,10 @@ mod tests {
         .await
         .expect("iterate");
         let feed = f.store.feed(f.farmer_id, 5).await.expect("feed");
-        assert_eq!(feed[0].title, "Water now: 1100 L", "no valve: advice only");
+        assert_eq!(
+            feed[0].title, "Water now: 850,000 L",
+            "no valve: advice only"
+        );
 
         let valve = Uuid::new_v4();
         let f = Seeded::new(&cfg, true, Some(valve), &falling).await;
@@ -755,7 +788,7 @@ mod tests {
         .await
         .expect("iterate");
         let feed = f.store.feed(f.farmer_id, 5).await.expect("feed");
-        assert_eq!(feed[0].title, "Watering automatically: 1100 L");
+        assert_eq!(feed[0].title, "Watering automatically: 850,000 L");
         let month = farm_common::db::month_key(Utc::now());
         let commands = f
             .store
@@ -773,7 +806,7 @@ mod tests {
                 commands[0].litres,
                 commands[0].status.as_str()
             ),
-            (valve, 1100.0, "sent")
+            (valve, 850_000.0, "sent")
         );
     }
 }

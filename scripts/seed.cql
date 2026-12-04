@@ -20,15 +20,15 @@ VALUES (22222222-2222-2222-2222-222222222222, 33333333-3333-3333-3333-3333333333
 INSERT INTO farm.field_state (field_id, farm_id, farmer_id, crop, stage, grid_cell, region_id, soil_moisture,
   automation_enabled, auto_threshold, max_litres_day, thresholds)
 VALUES (33333333-3333-3333-3333-333333333301, 22222222-2222-2222-2222-222222222222, 11111111-1111-1111-1111-111111111111,
-  'rice', 'tillering', '115:1049', 'region-a', 18.0, false, 0.85, 4000, {'moisture_low': 25.0, 'moisture_high': 35.0});
+  'rice', 'tillering', '115:1049', 'region-a', 18.0, false, 0.85, 1050000, {'moisture_low': 25.0, 'moisture_high': 35.0});
 INSERT INTO farm.field_state (field_id, farm_id, farmer_id, crop, stage, grid_cell, region_id, soil_moisture,
   automation_enabled, auto_threshold, max_litres_day, thresholds)
 VALUES (33333333-3333-3333-3333-333333333302, 22222222-2222-2222-2222-222222222222, 11111111-1111-1111-1111-111111111111,
-  'rice', 'heading', '115:1049', 'region-a', 34.0, false, 0.85, 3000, {'moisture_low': 25.0, 'moisture_high': 35.0});
+  'rice', 'heading', '115:1049', 'region-a', 34.0, false, 0.85, 700000, {'moisture_low': 25.0, 'moisture_high': 35.0});
 INSERT INTO farm.field_state (field_id, farm_id, farmer_id, crop, stage, grid_cell, region_id, soil_moisture,
   automation_enabled, auto_threshold, max_litres_day, thresholds)
 VALUES (33333333-3333-3333-3333-333333333303, 22222222-2222-2222-2222-222222222222, 11111111-1111-1111-1111-111111111111,
-  'chili', 'flowering', '115:1049', 'region-a', 24.0, false, 0.85, 800, {'moisture_low': 22.0, 'moisture_high': 32.0});
+  'chili', 'flowering', '115:1049', 'region-a', 24.0, false, 0.85, 150000, {'moisture_low': 22.0, 'moisture_high': 32.0});
 
 INSERT INTO farm.devices (device_id, field_id, kind, created_at)
 VALUES (44444444-4444-4444-4444-444444444401, 33333333-3333-3333-3333-333333333301, 'soil', toTimestamp(now()));

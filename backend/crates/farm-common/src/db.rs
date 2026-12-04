@@ -46,7 +46,7 @@ struct Statements {
     list_cells: PreparedStatement,
     fields_in_cell: PreparedStatement,
     get_field_devices: PreparedStatement,
-    get_field_area: PreparedStatement,
+    get_field_profile: PreparedStatement,
     get_readings_since: PreparedStatement,
     get_water_today: PreparedStatement,
     update_field_observed: PreparedStatement,
@@ -158,6 +158,14 @@ pub struct FeedItem {
 }
 
 /// A `decision_log` row as the API shows it (tech spec §3.5).
+/// A field's details as the decision loop uses them (`fields_by_farm`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FieldProfile {
+    pub area_ha: Option<f32>,
+    pub soil_type: Option<String>,
+    pub planting_date: Option<NaiveDate>,
+}
+
 #[derive(Debug, Clone)]
 pub struct LoggedDecision {
     pub decision_id: Uuid,
@@ -363,8 +371,8 @@ impl Store {
                 "SELECT field_id FROM fields_by_cell WHERE grid_cell = ?").await?,
             get_field_devices: prepare(&session, t, Consistency::LocalOne, true,
                 "SELECT device_id, kind FROM devices_by_field WHERE field_id = ?").await?,
-            get_field_area: prepare(&session, t, Consistency::LocalOne, true,
-                "SELECT area_ha FROM fields_by_farm WHERE farm_id = ? AND field_id = ?").await?,
+            get_field_profile: prepare(&session, t, Consistency::LocalOne, true,
+                "SELECT area_ha, soil_type, planting_date FROM fields_by_farm WHERE farm_id = ? AND field_id = ?").await?,
             get_readings_since: prepare(&session, t, Consistency::LocalOne, true,
                 "SELECT ts, metric, value FROM sensor_readings WHERE device_id = ? AND day = ? AND ts > ?").await?,
             get_water_today: prepare(&session, t, Consistency::LocalQuorum, true,
@@ -812,13 +820,20 @@ impl Store {
         Ok(out)
     }
 
-    /// A field's area in hectares, from its details row.
-    pub async fn field_area(&self, farm_id: Uuid, field_id: Uuid) -> Result<Option<f32>> {
+    /// What the decision loop needs from a field's details row: area, soil and planting date.
+    pub async fn field_profile(&self, farm_id: Uuid, field_id: Uuid) -> Result<FieldProfile> {
         let rows = self
-            .exec(&self.q.get_field_area, (farm_id, field_id))
+            .exec(&self.q.get_field_profile, (farm_id, field_id))
             .await?
             .into_rows_result()?;
-        Ok(rows.maybe_first_row::<(Option<f32>,)>()?.and_then(|(a,)| a))
+        let row = rows
+            .maybe_first_row::<(Option<f32>, Option<String>, Option<NaiveDate>)>()?
+            .unwrap_or_default();
+        Ok(FieldProfile {
+            area_ha: row.0,
+            soil_type: row.1,
+            planting_date: row.2,
+        })
     }
 
     /// Q4: a device's readings on `day` newer than `since`, newest first, as `(ts, metric, value)`.

@@ -8,13 +8,14 @@
 use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, Duration, NaiveDate, Utc};
+use farm_common::db::FieldProfile;
 use uuid::Uuid;
 
 /// How far back readings count.
 pub const WINDOW: Duration = Duration::hours(24);
 /// One moisture point is kept per bucket: the newest reading in it.
 pub const BUCKET: Duration = Duration::minutes(15);
-/// How often the field's devices and area are read again.
+/// How often the field's devices and details (area, soil, planting date) are read again.
 pub const LAYOUT_REFRESH: Duration = Duration::hours(1);
 /// Area used when a field has no details row (simulated and seeded fields).
 pub const DEFAULT_AREA_HA: f32 = 1.0;
@@ -26,6 +27,8 @@ pub struct Memory {
     /// The valve that automated watering commands go to, if the field has one.
     valve: Option<Uuid>,
     pub area_ha: f32,
+    pub soil_type: Option<String>,
+    pub planting_date: Option<NaiveDate>,
     layout_at: Option<DateTime<Utc>>,
     /// Per device: the newest reading time read so far.
     seen: HashMap<Uuid, DateTime<Utc>>,
@@ -39,19 +42,24 @@ impl Memory {
         self.layout_at.is_none_or(|t| now - t >= LAYOUT_REFRESH)
     }
 
-    /// Sets the field's soil devices, valve and area. A device that is new to the loop is read
+    /// Sets the field's soil devices, valve and details. A device that is new to the loop is read
     /// from 24 h back; one that left is forgotten.
     pub fn set_layout(
         &mut self,
         devices: Vec<Uuid>,
         valve: Option<Uuid>,
-        area_ha: Option<f32>,
+        profile: FieldProfile,
         now: DateTime<Utc>,
     ) {
         self.seen.retain(|d, _| devices.contains(d));
         self.devices = devices;
         self.valve = valve;
-        self.area_ha = area_ha.filter(|a| *a > 0.0).unwrap_or(DEFAULT_AREA_HA);
+        self.area_ha = profile
+            .area_ha
+            .filter(|a| *a > 0.0)
+            .unwrap_or(DEFAULT_AREA_HA);
+        self.soil_type = profile.soil_type;
+        self.planting_date = profile.planting_date;
         self.layout_at = Some(now);
     }
 
@@ -180,7 +188,7 @@ mod tests {
         let mut mem = Memory::default();
         let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
         assert!(mem.needs_layout(at(6, 0)));
-        mem.set_layout(vec![a, b], None, None, at(6, 0));
+        mem.set_layout(vec![a, b], None, FieldProfile::default(), at(6, 0));
         assert_eq!(mem.area_ha, DEFAULT_AREA_HA);
         assert_eq!(mem.valve(), None);
         assert!(!mem.needs_layout(at(6, 59)));
@@ -188,7 +196,15 @@ mod tests {
         mem.add(a, at(6, 10), 25.0);
         mem.add(b, at(6, 11), 26.0);
         let v = Uuid::new_v4();
-        mem.set_layout(vec![a], Some(v), Some(2.5), at(7, 0));
+        mem.set_layout(
+            vec![a],
+            Some(v),
+            FieldProfile {
+                area_ha: Some(2.5),
+                ..Default::default()
+            },
+            at(7, 0),
+        );
         assert_eq!(mem.area_ha, 2.5);
         assert_eq!(mem.valve(), Some(v));
         assert_eq!(mem.since(b, at(7, 0)), at(7, 0) - WINDOW, "b left");
