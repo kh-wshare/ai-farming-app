@@ -124,7 +124,12 @@ pub async fn request_code(
             "A code was just sent. Wait a minute before asking again",
         ));
     }
-    otp::deliver(auth.delivery, &phone, &code).await?;
+    if !otp::deliver(auth.delivery, auth.sms.as_ref(), &phone, &code).await? {
+        return Err(ApiError::bad_request(
+            "phone_unreachable",
+            "This number cannot receive text messages",
+        ));
+    }
     count("otp", "sent");
     Ok(Json(CodeSent {
         resend_after_secs: RESEND_AFTER.num_seconds(),

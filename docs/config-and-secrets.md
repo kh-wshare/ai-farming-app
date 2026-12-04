@@ -43,7 +43,7 @@ Locally: `cp .env.example .env`. The `make` targets load `.env` automatically.
 | `NATS_CREDS_FILE` 🔒 | ingest, engine | none | Required. NATS `.creds` file (user JWT + NKey seed) |
 | `HTTP_ADDR` | api | `0.0.0.0:8080` | Same |
 | `JWT_SECRET_FILE` 🔒 | api | none: a random key per start | Required. At least 32 bytes (`openssl rand -base64 48`). Signs access tokens and keys sign-in code hashes; rotating it signs everyone out at their next request |
-| `OTP_DELIVERY` | api | `log` | `log` in staging (codes in the API log), `disabled` in production until the SMS gateway lands (`log` is refused there) |
+| `OTP_DELIVERY` | api | `log` | `log` in staging (codes in the API log); `sms` (or `disabled`) in production, where `log` is refused. `sms` sends through the gateway below |
 | `OTP_TEST_PHONE`, `OTP_TEST_CODE` | api | none | Local only: that phone (E.164) always gets that 6-digit code. Refused unless `APP_ENV=local`. `make seed` links the phone to the demo farmer |
 | `METRICS_ADDR` | all | `0.0.0.0:9100` | Same |
 | `WEATHER_API_KEY_FILE` 🔒 | weather | none: Open-Meteo's free API | Required in production (the free API is non-commercial only). Switches the default URL to the paid API |
@@ -51,6 +51,16 @@ Locally: `cp .env.example .env`. The `make` targets load `.env` automatically.
 | `WEATHER_INTERVAL_SECS` | weather | `3600` | `3600`; at least 60 |
 | `WORKER_ID` | engine | `engine-0` | Required. Use the pod name |
 | `WORKERS` | engine | `WORKER_ID` | Required. Must include `WORKER_ID` |
+| `PUSH_DELIVERY` | engine | `fcm` when `FCM_CREDENTIALS_FILE` is set, else `log` | `fcm` (`log` is refused in production) |
+| `FCM_CREDENTIALS_FILE` 🔒 | engine | none | Required in production. The Firebase service account's JSON key, with permission to send FCM messages only |
+| `FCM_API_URL` | engine | `https://fcm.googleapis.com` | Same |
+| `SMS_DELIVERY` | engine, api | `twilio` when `TWILIO_ACCOUNT_SID` is set, else `log` | `twilio` (`log` is refused in production). farm-api reads it only with `OTP_DELIVERY=sms` |
+| `TWILIO_ACCOUNT_SID` | engine, api | none | Required for `twilio` |
+| `TWILIO_AUTH_TOKEN_FILE` 🔒 | engine, api | none | Required for `twilio`. Prefer an API key's secret over the account's main token |
+| `TWILIO_FROM` | engine, api | none | Required for `twilio`: sender number in E.164, or a Messaging Service SID (`MG…`) |
+| `TWILIO_API_URL` | engine, api | `https://api.twilio.com` | Same |
+| `NOTIFY_MAX_PER_HOUR` | engine | `6` | Normal notifications per farmer per hour; severe alerts are always sent |
+| `NOTIFY_SMS_AFTER_SECS` | engine | `21600` (6 h) | Also send by SMS when the farmer's app has not synced for this long |
 | `RUST_LOG` | all | `info` | `info` |
 
 🔒 = secret. Each `*_PASSWORD_FILE` also accepts a plain `*_PASSWORD`, for local testing only. Setting both is an error. File values have a trailing newline trimmed.
@@ -125,5 +135,4 @@ volumes:
 ## Not covered yet
 
 - TLS from the services to ScyllaDB, the MQTT broker and NATS (NFR-10). This is needed before production, and its CA and client certificates will be delivered the same way.
-- Secrets for features not built yet: the JWT signing key (FR-01), SMS/push provider keys (farm-notify). Each is added through the steps above when its feature lands.
 - Secret scanning in CI (for example gitleaks) to catch a secret committed by mistake.

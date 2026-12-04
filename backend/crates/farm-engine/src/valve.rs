@@ -26,7 +26,7 @@ use std::{
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use farm_common::{Config, Store, db::CommandEnd};
-use farm_notify::Notifier;
+use farm_notify::{Notification, Notifier, Severity};
 use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS};
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -416,7 +416,15 @@ impl Valves {
         let Some(farmer_id) = cmd.farmer_id else {
             return Ok(());
         };
-        self.notifier.send(farmer_id, title, body).await?;
+        // The farmer may have to go and open or close the valve by hand.
+        self.notifier
+            .send(Notification {
+                farmer_id,
+                title: title.to_owned(),
+                body: body.to_owned(),
+                severity: Severity::Severe,
+            })
+            .await?;
         self.store.count_alert(cmd.field_id, now).await
     }
 }
@@ -499,13 +507,9 @@ mod tests {
     struct Recorder(Mutex<Vec<String>>);
 
     impl Notifier for Recorder {
-        fn send<'a>(
-            &'a self,
-            _farmer_id: Uuid,
-            title: &'a str,
-            _body: &'a str,
-        ) -> farm_notify::BoxFuture<'a, Result<()>> {
-            lock(&self.0).push(title.to_owned());
+        fn send(&self, n: Notification) -> farm_notify::BoxFuture<'_, Result<()>> {
+            assert_eq!(n.severity, Severity::Severe, "valve alerts are severe");
+            lock(&self.0).push(n.title);
             Box::pin(async { Ok(()) })
         }
     }

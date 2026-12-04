@@ -235,8 +235,9 @@ impl WorkerConfig {
 pub enum OtpDelivery {
     /// Write the code to farm-api's log. Local and staging only: never in production.
     Log,
-    /// No delivery: `POST /v1/auth/otp` answers 503. The production setting until the SMS
-    /// gateway (FR-12) is added.
+    /// Send it by SMS through the gateway in [`SmsConfig`].
+    Sms,
+    /// No delivery: `POST /v1/auth/otp` answers 503. The production default, until `sms` is set.
     Disabled,
 }
 
@@ -246,8 +247,9 @@ impl FromStr for OtpDelivery {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "log" => Ok(Self::Log),
+            "sms" => Ok(Self::Sms),
             "disabled" => Ok(Self::Disabled),
-            other => Err(format!("expected log or disabled, got {other:?}")),
+            other => Err(format!("expected log, sms or disabled, got {other:?}")),
         }
     }
 }
@@ -403,6 +405,128 @@ impl WeatherConfig {
     }
 }
 
+pub const TWILIO_API_URL: &str = "https://api.twilio.com";
+pub const FCM_API_URL: &str = "https://fcm.googleapis.com";
+
+/// The SMS gateway (FR-12): sign-in codes and the notification fallback.
+#[derive(Debug, Clone)]
+pub enum SmsConfig {
+    /// Write messages to the log instead of sending them. Not allowed in production.
+    Log,
+    Twilio(TwilioConfig),
+}
+
+/// `SMS_DELIVERY=twilio`.
+#[derive(Debug, Clone)]
+pub struct TwilioConfig {
+    /// `TWILIO_ACCOUNT_SID` (`AC…`).
+    pub account_sid: String,
+    /// `TWILIO_AUTH_TOKEN[_FILE]`.
+    pub auth_token: Secret,
+    /// `TWILIO_FROM`: the sender, a number in E.164 or a Messaging Service SID (`MG…`).
+    pub from: String,
+    /// `TWILIO_API_URL`: default `https://api.twilio.com`; tests point it at a local server.
+    pub api_url: String,
+}
+
+/// Push notifications (FR-12).
+#[derive(Debug, Clone)]
+pub enum PushConfig {
+    /// Write notifications to the log instead of sending them. Not allowed in production.
+    Log,
+    Fcm(FcmConfig),
+}
+
+/// `PUSH_DELIVERY=fcm`: Firebase Cloud Messaging, HTTP v1 API.
+#[derive(Debug, Clone)]
+pub struct FcmConfig {
+    /// `FCM_CREDENTIALS_FILE`: the Firebase service account's JSON key (project id, client email,
+    /// private key).
+    pub credentials: Secret,
+    /// `FCM_API_URL`: default `https://fcm.googleapis.com`; tests point it at a local server.
+    pub api_url: String,
+}
+
+/// How the engine reaches farmers. Kept apart from [`Config`] because only the engine (and
+/// farm-api, for sign-in codes by SMS) needs it.
+#[derive(Debug, Clone)]
+pub struct NotifyConfig {
+    /// `PUSH_DELIVERY`: `fcm` or `log`. Default `fcm` when FCM credentials are set, else `log`.
+    pub push: PushConfig,
+    pub sms: SmsConfig,
+    /// `NOTIFY_MAX_PER_HOUR`: notifications per farmer per hour, default 6. Severe alerts are
+    /// always sent and not counted against it.
+    pub max_per_hour: u32,
+    /// `NOTIFY_SMS_AFTER_SECS`: also send an SMS when the app has not synced for this long.
+    /// Default 21600 (6 h).
+    pub sms_after: Duration,
+}
+
+impl SmsConfig {
+    pub fn from_env() -> Result<Self> {
+        Self::from_lookup(env_lookup)
+    }
+
+    /// Same as [`SmsConfig::from_env`], reading variables through `lookup`.
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let mut r = Reader::new(&lookup);
+        let sms = r.sms();
+        r.finish()?;
+        Ok(sms)
+    }
+}
+
+impl NotifyConfig {
+    pub fn from_env() -> Result<Self> {
+        Self::from_lookup(env_lookup)
+    }
+
+    /// Same as [`NotifyConfig::from_env`], reading variables through `lookup`.
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let mut r = Reader::new(&lookup);
+        let credentials = r.secret("FCM_CREDENTIALS");
+        let default = if credentials.is_some() { "fcm" } else { "log" };
+        let push = match r.get("PUSH_DELIVERY").as_deref().unwrap_or(default) {
+            "log" => PushConfig::Log,
+            "fcm" => match credentials {
+                Some(credentials) => PushConfig::Fcm(FcmConfig {
+                    credentials,
+                    api_url: r.url("FCM_API_URL", FCM_API_URL),
+                }),
+                None => {
+                    r.fail("PUSH_DELIVERY=fcm needs FCM_CREDENTIALS_FILE".into());
+                    PushConfig::Log
+                }
+            },
+            other => {
+                r.fail(format!(
+                    "PUSH_DELIVERY={other:?} is invalid: expected fcm or log"
+                ));
+                PushConfig::Log
+            }
+        };
+        if r.env == AppEnv::Production && matches!(push, PushConfig::Log) {
+            r.fail(
+                "PUSH_DELIVERY=log would not reach farmers in production: set FCM_CREDENTIALS_FILE"
+                    .into(),
+            );
+        }
+        let sms = r.sms();
+        let max_per_hour: u32 = r.parse("NOTIFY_MAX_PER_HOUR", 6);
+        if max_per_hour == 0 {
+            r.fail("NOTIFY_MAX_PER_HOUR must be at least 1".into());
+        }
+        let sms_after: u64 = r.parse("NOTIFY_SMS_AFTER_SECS", 6 * 3600);
+        r.finish()?;
+        Ok(Self {
+            push,
+            sms,
+            max_per_hour,
+            sms_after: Duration::from_secs(sms_after),
+        })
+    }
+}
+
 /// How farm-migrate creates the keyspace. Kept apart from [`Config`] because only the
 /// migration runner needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -543,6 +667,60 @@ impl<'a> Reader<'a> {
             self.fail(format!("{key}={raw:?} is invalid: {e}"));
             default
         })
+    }
+
+    /// An http(s) URL with a default.
+    fn url(&mut self, key: &str, default: &str) -> String {
+        let url = self.get(key).unwrap_or_else(|| default.to_owned());
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            self.fail(format!("{key}={url:?} is not an http(s) URL"));
+        }
+        url.trim_end_matches('/').to_owned()
+    }
+
+    /// `SMS_DELIVERY`: `twilio` or `log`. Default `twilio` when `TWILIO_ACCOUNT_SID` is set.
+    fn sms(&mut self) -> SmsConfig {
+        let sid = self.get("TWILIO_ACCOUNT_SID");
+        let default = if sid.is_some() { "twilio" } else { "log" };
+        let sms = match self.get("SMS_DELIVERY").as_deref().unwrap_or(default) {
+            "log" => SmsConfig::Log,
+            "twilio" => {
+                let token = self.secret("TWILIO_AUTH_TOKEN");
+                let from = self.get("TWILIO_FROM");
+                let api_url = self.url("TWILIO_API_URL", TWILIO_API_URL);
+                match (sid, token, from) {
+                    (Some(account_sid), Some(auth_token), Some(from)) => {
+                        SmsConfig::Twilio(TwilioConfig {
+                            account_sid,
+                            auth_token,
+                            from,
+                            api_url,
+                        })
+                    }
+                    _ => {
+                        self.fail(
+                            "SMS_DELIVERY=twilio needs TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN_FILE \
+                             and TWILIO_FROM"
+                                .into(),
+                        );
+                        SmsConfig::Log
+                    }
+                }
+            }
+            other => {
+                self.fail(format!(
+                    "SMS_DELIVERY={other:?} is invalid: expected twilio or log"
+                ));
+                SmsConfig::Log
+            }
+        };
+        if self.env == AppEnv::Production && matches!(sms, SmsConfig::Log) {
+            self.fail(
+                "SMS_DELIVERY=log would not reach farmers in production: set the TWILIO_* variables"
+                    .into(),
+            );
+        }
+        sms
     }
 
     /// A secret from `KEY` or `KEY_FILE`. Error messages never include the value.
@@ -897,9 +1075,60 @@ mod tests {
 
         let msg = format!(
             "{:#}",
-            AuthConfig::from_lookup(lookup(&[("OTP_DELIVERY", "sms")])).expect_err("unknown")
+            AuthConfig::from_lookup(lookup(&[("OTP_DELIVERY", "email")])).expect_err("unknown")
         );
         assert!(msg.contains("OTP_DELIVERY"), "{msg}");
+    }
+
+    #[test]
+    fn notifications_log_locally_and_need_real_channels_in_production() {
+        let cfg = NotifyConfig::from_lookup(lookup(&[])).expect("local");
+        assert!(matches!(cfg.push, PushConfig::Log));
+        assert!(matches!(cfg.sms, SmsConfig::Log));
+        assert_eq!((cfg.max_per_hour, cfg.sms_after.as_secs()), (6, 21_600));
+
+        let msg = format!(
+            "{:#}",
+            NotifyConfig::from_lookup(lookup(&[("APP_ENV", "production")])).expect_err("refused")
+        );
+        assert!(msg.contains("PUSH_DELIVERY=log"), "{msg}");
+        assert!(msg.contains("SMS_DELIVERY=log"), "{msg}");
+
+        let token = TempFile::new("twilio-token\n");
+        let fcm = TempFile::new(r#"{"project_id":"p"}"#);
+        let vars = [
+            ("APP_ENV", "production"),
+            ("TWILIO_ACCOUNT_SID", "AC123"),
+            ("TWILIO_AUTH_TOKEN_FILE", token.path()),
+            ("TWILIO_FROM", "+15550001111"),
+            ("FCM_CREDENTIALS_FILE", fcm.path()),
+            ("NOTIFY_MAX_PER_HOUR", "3"),
+        ];
+        let cfg = NotifyConfig::from_lookup(lookup(&vars)).expect("production");
+        let SmsConfig::Twilio(t) = &cfg.sms else {
+            panic!("twilio")
+        };
+        assert_eq!(
+            (
+                t.account_sid.as_str(),
+                t.auth_token.expose(),
+                t.from.as_str()
+            ),
+            ("AC123", "twilio-token", "+15550001111")
+        );
+        assert_eq!(t.api_url, TWILIO_API_URL);
+        assert!(matches!(&cfg.push, PushConfig::Fcm(f) if f.api_url == FCM_API_URL));
+        assert_eq!(cfg.max_per_hour, 3);
+        assert!(
+            !format!("{cfg:?}").contains("twilio-token"),
+            "token leaked into Debug"
+        );
+
+        let msg = format!(
+            "{:#}",
+            SmsConfig::from_lookup(lookup(&[("SMS_DELIVERY", "twilio")])).expect_err("incomplete")
+        );
+        assert!(msg.contains("TWILIO_FROM"), "{msg}");
     }
 
     #[test]

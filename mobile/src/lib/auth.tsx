@@ -15,6 +15,7 @@ import {
 
 import { api, type Session, setAccessToken } from "./api";
 import { offline } from "./offline";
+import { push } from "./push";
 import { storage } from "./storage";
 
 const STORAGE_KEY = "auth.session";
@@ -60,6 +61,8 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
       signOut: async () => {
         // The saved feed and queued answers are this farmer's data: don't leave them on the phone.
         if (session) await offline.clear(session.user.user_id);
+        // While still signed in: removing the token needs the access token.
+        await push.unregister();
         setAccessToken(null);
         await storage.remove(STORAGE_KEY);
         setSession(null);
@@ -67,6 +70,13 @@ export function AuthProvider({ children }: { children: ReactNode }): JSX.Element
     }),
     [isReady, session]
   );
+
+  // Register for push once signed in (again at every start, which keeps the token fresh).
+  const userId = session?.user.user_id;
+  const demo = session?.access_token === "demo";
+  useEffect(() => {
+    if (userId && !demo) void push.register();
+  }, [userId, demo]);
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

@@ -534,6 +534,7 @@ dependencies = [
  "axum",
  "chrono",
  "farm-common",
+ "farm-notify",
  "futures",
  "hmac",
  "http-body-util",
@@ -653,6 +654,16 @@ name = "farm-notify"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "chrono",
+ "farm-common",
+ "metrics",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "tokio",
  "tracing",
  "uuid",
 ]

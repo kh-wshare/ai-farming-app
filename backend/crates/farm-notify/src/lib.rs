@@ -1,36 +1,70 @@
-//! Notifications to farmers.
+//! Notifications to farmers (FR-12).
 //!
-//! The engine depends only on [`Notifier`]. v0 ships [`LogNotifier`] for local development;
-//! FCM push and an SMS gateway (with the 6-hour offline fallback, FR-12) implement the same trait.
+//! The engine depends only on [`Notifier`]. [`Router`] is the real one: it picks the channels
+//! (FCM push, and SMS when the app has not synced for 6 hours, the alert is severe or there is no
+//! push token), applies the per-farmer rate limit and records what was sent. [`LogNotifier`]
+//! only logs, for tests.
+
+mod push;
+mod router;
+mod sms;
 
 use std::{future::Future, pin::Pin};
 
 use anyhow::Result;
 use uuid::Uuid;
 
+pub use push::{Fcm, LogPush, PushOutcome, PushSender, push_sender};
+pub use router::{Delivery, Limits, Plan, Router, plan};
+pub use sms::{LogSms, SmsOutcome, SmsSender, Twilio, sms_sender};
+
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Severity {
+    /// Advice and routine news: rate-limited, SMS only as a fallback.
+    Normal,
+    /// Needs the farmer now (a valve that does not answer, severe weather): always sent, and
+    /// by SMS too.
+    Severe,
+}
+
+impl Severity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Severe => "severe",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Notification {
+    pub farmer_id: Uuid,
+    pub title: String,
+    pub body: String,
+    pub severity: Severity,
+}
+
 pub trait Notifier: Send + Sync {
-    fn send<'a>(
-        &'a self,
-        farmer_id: Uuid,
-        title: &'a str,
-        body: &'a str,
-    ) -> BoxFuture<'a, Result<()>>;
+    /// Hands `n` over for delivery and returns without waiting for it. Delivery problems are
+    /// logged and counted, not returned: what the farmer is told is in the feed either way.
+    fn send(&self, n: Notification) -> BoxFuture<'_, Result<()>>;
 }
 
 /// Writes notifications to the log instead of sending them.
 pub struct LogNotifier;
 
 impl Notifier for LogNotifier {
-    fn send<'a>(
-        &'a self,
-        farmer_id: Uuid,
-        title: &'a str,
-        body: &'a str,
-    ) -> BoxFuture<'a, Result<()>> {
+    fn send(&self, n: Notification) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
-            tracing::info!(%farmer_id, title, body, "notification (log only)");
+            tracing::info!(
+                farmer_id = %n.farmer_id,
+                title = n.title,
+                body = n.body,
+                severity = n.severity.as_str(),
+                "notification (log only)"
+            );
             Ok(())
         })
     }

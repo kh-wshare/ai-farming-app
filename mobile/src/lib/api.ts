@@ -105,7 +105,7 @@ export function isNetworkError(error: unknown): boolean {
 }
 
 async function request<T>(
-  method: "GET" | "POST" | "PATCH",
+  method: "GET" | "POST" | "PATCH" | "DELETE",
   path: string,
   body?: unknown,
   idempotencyKey?: string
@@ -180,6 +180,13 @@ export const api = {
       { action, ...(opts.note ? { note: opts.note } : {}) },
       opts.idempotencyKey
     ),
+
+  /** FR-12. Registers (or renews) this phone's push token for the signed-in user. */
+  registerPushToken: (token: string, platform: "android" | "ios") =>
+    request<void>("POST", "/v1/push-tokens", { token, platform }),
+
+  removePushToken: (token: string) =>
+    request<void>("DELETE", `/v1/push-tokens/${encodeURIComponent(token)}`),
 
   /** FR-14. TODO: the spec streams the answer as Server-Sent Events; farm-api has no route yet. */
   ask: (message: string) => request<AssistantReply>("POST", "/v1/assistant/messages", { message }),

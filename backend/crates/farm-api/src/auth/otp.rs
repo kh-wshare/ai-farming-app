@@ -3,6 +3,7 @@
 use anyhow::Result;
 use chrono::Duration;
 use farm_common::OtpDelivery;
+use farm_notify::{SmsOutcome, SmsSender};
 use hmac::{Hmac, Mac};
 use rand::Rng;
 use sha2::Sha256;
@@ -76,8 +77,14 @@ impl CodeHasher {
     }
 }
 
-/// Sends `code` to `phone`. The route checks for [`OtpDelivery::Disabled`] before making a code.
-pub async fn deliver(delivery: OtpDelivery, phone: &str, code: &str) -> Result<()> {
+/// Sends `code` to `phone`. `false` when the SMS gateway will not send to this number. The route
+/// checks for [`OtpDelivery::Disabled`] before making a code.
+pub async fn deliver(
+    delivery: OtpDelivery,
+    sms: &dyn SmsSender,
+    phone: &str,
+    code: &str,
+) -> Result<bool> {
     match delivery {
         OtpDelivery::Log => {
             tracing::warn!(
@@ -85,9 +92,21 @@ pub async fn deliver(delivery: OtpDelivery, phone: &str, code: &str) -> Result<(
                 code,
                 "sign-in code (OTP_DELIVERY=log: no SMS is sent)"
             );
-            Ok(())
+            Ok(true)
         }
-        // TODO(FR-12): send through the SMS gateway when it lands in farm-notify.
+        OtpDelivery::Sms => {
+            let text = format!(
+                "Your sign-in code is {code}. It expires in {} minutes. Do not share it.",
+                CODE_TTL.num_minutes()
+            );
+            match sms.send(phone, &text).await? {
+                SmsOutcome::Sent => Ok(true),
+                SmsOutcome::Refused(why) => {
+                    tracing::info!(phone, why, "SMS gateway refused the sign-in code");
+                    Ok(false)
+                }
+            }
+        }
         OtpDelivery::Disabled => anyhow::bail!("sign-in code delivery is disabled"),
     }
 }

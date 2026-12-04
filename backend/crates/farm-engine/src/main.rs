@@ -9,7 +9,10 @@ mod valve;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use anyhow::Result;
-use farm_common::{Config, Store, Uses, WorkerConfig, messaging, model::WakeEvent, telemetry};
+use farm_common::{
+    Config, NotifyConfig, PushConfig, SmsConfig, Store, Uses, WorkerConfig, messaging,
+    model::WakeEvent, telemetry,
+};
 use farm_models::IrrigationBaseline;
 use futures::StreamExt;
 use tokio::sync::{Semaphore, mpsc};
@@ -31,7 +34,25 @@ async fn main() -> Result<()> {
     } = WorkerConfig::from_env()?;
 
     let store = Store::connect(&cfg).await?;
-    let notifier: Arc<dyn farm_notify::Notifier> = Arc::new(farm_notify::LogNotifier);
+    let notify_cfg = NotifyConfig::from_env()?;
+    let notifier: Arc<dyn farm_notify::Notifier> = Arc::new(farm_notify::Router::from_config(
+        store.clone(),
+        &notify_cfg,
+    )?);
+    let push = match notify_cfg.push {
+        PushConfig::Log => "log",
+        PushConfig::Fcm(_) => "fcm",
+    };
+    let sms = match notify_cfg.sms {
+        SmsConfig::Log => "log",
+        SmsConfig::Twilio(_) => "twilio",
+    };
+    tracing::info!(
+        push,
+        sms,
+        max_per_hour = notify_cfg.max_per_hour,
+        "notifications"
+    );
     let valves = valve::Valves::connect(
         &cfg,
         format!("farm-engine-{me}-{}", Uuid::new_v4().simple()),

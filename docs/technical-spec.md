@@ -162,6 +162,13 @@ Each iteration is an **evaluation**. When an evaluation produces a new recommend
 | snooze | that kind of advice, 2 h | when the hold ends, if the model still proposes it |
 | accept | lifts a hold on that kind | — |
 
+**Notifications (FR-12).** A recorded decision is handed to `farm-notify`, which delivers it in the background so a slow gateway never holds up a loop:
+
+- push (FCM HTTP v1) to every phone the farmer registered;
+- SMS (Twilio) too when the alert is severe, the app has not fetched the feed for 6 hours (`users.last_sync_at`), there is no push token, or every push failed;
+- at most `NOTIFY_MAX_PER_HOUR` (6) normal notifications per farmer per hour, counted in `notifications_by_farmer` (30-day TTL). Over the limit a notification is dropped; the advice is still in the feed. Severe alerts (a valve that does not answer) are always sent;
+- FCM's "unregistered" answer deletes the token. Metrics: `notifications_total{channel}`, `notifications_dropped_total{reason}`, `notification_errors_total{channel}`.
+
 While a hold is on, the loop counts a proposal of that kind as an evaluation and does not record it, notify or command a valve, even on a Feedback wake. An answer to an older decision is stored but leaves the hold alone. A decision's `month` is taken from its timeuuid, so the API finds the decision's partition from the id alone.
 
 ### 3.6 Safety guard rules (v1)
@@ -404,7 +411,8 @@ Driver settings: token-aware + shard-aware load balancing, prepared statements c
 | GET / POST | `/v1/fields/{field_id}/devices` | List devices with last-seen and battery / pair a device (QR code); the device key is returned once | farmer, manager |
 | GET | `/v1/fields/{field_id}/state` | Current state + last decision | farmer, manager, agronomist |
 | POST | `/v1/fields/{field_id}/readings` | Manual reading (no sensor) | farmer |
-| GET | `/v1/feed?cursor=` | Recommendations feed (paged, < 50 KB) | farmer, manager |
+| GET | `/v1/feed?cursor=` | Recommendations feed (paged, < 50 KB). Fetching it marks the app as synced | farmer, manager |
+| POST / DELETE | `/v1/push-tokens`, `/v1/push-tokens/{token}` | Register (or renew) / remove this phone's FCM token: at sign-in and every start / at sign-out | farmer, manager, agronomist |
 | POST | `/v1/decisions/{decision_id}/feedback` | `{"action": "accept" \| "reject" \| "snooze", "note": "..."}` | farmer, manager |
 | POST | `/v1/decisions/{decision_id}/override` | Agronomist override with note | agronomist |
 | POST | `/v1/fields/{field_id}/photos` | Leaf photo → 202 + job id; result via push and `/v1/jobs/{id}` | farmer |

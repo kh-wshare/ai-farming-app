@@ -61,6 +61,24 @@ struct Statements {
     set_feed_status: PreparedStatement,
     set_hold: PreparedStatement,
     clear_hold: PreparedStatement,
+    get_contact: PreparedStatement,
+    get_push_tokens: PreparedStatement,
+    insert_push_token: PreparedStatement,
+    delete_push_token: PreparedStatement,
+    update_last_sync: PreparedStatement,
+    count_notifications: PreparedStatement,
+    insert_notification: PreparedStatement,
+}
+
+/// How to reach a user (FR-12).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Contact {
+    /// In E.164.
+    pub phone: Option<String>,
+    /// When their app last fetched the feed.
+    pub last_sync_at: Option<DateTime<Utc>>,
+    /// FCM registration tokens, one per phone they are signed in on.
+    pub push_tokens: Vec<String>,
 }
 
 /// Longest feed title and reason, in characters. With these a full feed page (50 items) stays
@@ -279,6 +297,22 @@ impl Store {
                 "UPDATE field_state SET hold_kind = ?, hold_until = ?, hold_repeat = ? WHERE field_id = ?").await?,
             clear_hold: prepare(&session, t, Consistency::LocalQuorum, true,
                 "DELETE hold_kind, hold_until, hold_repeat FROM field_state WHERE field_id = ?").await?,
+            get_contact: prepare(&session, t, Consistency::LocalOne, true,
+                "SELECT phone, last_sync_at FROM users WHERE user_id = ?").await?,
+            get_push_tokens: prepare(&session, t, Consistency::LocalOne, true,
+                "SELECT device_token FROM push_tokens WHERE user_id = ? LIMIT 20").await?,
+            insert_push_token: prepare(&session, t, Consistency::LocalQuorum, true,
+                "INSERT INTO push_tokens (user_id, device_token, platform, updated_at) VALUES (?, ?, ?, ?)").await?,
+            delete_push_token: prepare(&session, t, Consistency::LocalQuorum, true,
+                "DELETE FROM push_tokens WHERE user_id = ? AND device_token = ?").await?,
+            update_last_sync: prepare(&session, t, Consistency::LocalOne, true,
+                "UPDATE users SET last_sync_at = ? WHERE user_id = ?").await?,
+            count_notifications: prepare(&session, t, Consistency::LocalQuorum, true,
+                "SELECT COUNT(*) FROM notifications_by_farmer WHERE farmer_id = ? AND day = ? \
+                 AND sent_at > maxTimeuuid(?)").await?,
+            insert_notification: prepare(&session, t, Consistency::LocalQuorum, true,
+                "INSERT INTO notifications_by_farmer (farmer_id, day, sent_at, channels, severity, title) \
+                 VALUES (?, ?, ?, ?, ?, ?)").await?,
         };
 
         tracing::info!(nodes = ?cfg.scylla_nodes, keyspace = %cfg.scylla_keyspace, "connected to ScyllaDB");
@@ -794,6 +828,100 @@ impl Store {
             Ok::<_, anyhow::Error>(())
         };
         tokio::try_join!(log, feed, hold)?;
+        Ok(())
+    }
+
+    /// How to reach `user_id`: phone, last sync and push tokens. `None` when there is no user row.
+    pub async fn contact(&self, user_id: Uuid) -> Result<Option<Contact>> {
+        let user = self.exec(&self.q.get_contact, (user_id,));
+        let tokens = self.exec(&self.q.get_push_tokens, (user_id,));
+        let (user, tokens) = tokio::try_join!(user, tokens)?;
+        let user = user.into_rows_result()?;
+        let Some((phone, last_sync_at)) =
+            user.maybe_first_row::<(Option<String>, Option<DateTime<Utc>>)>()?
+        else {
+            return Ok(None);
+        };
+        let push_tokens = tokens
+            .into_rows_result()?
+            .rows::<(String,)>()?
+            .map(|r| r.map(|(t,)| t))
+            .collect::<Result<_, _>>()?;
+        Ok(Some(Contact {
+            phone,
+            last_sync_at,
+            push_tokens,
+        }))
+    }
+
+    /// Registers (or renews, resetting its 60-day TTL) a phone's push token.
+    pub async fn save_push_token(
+        &self,
+        user_id: Uuid,
+        token: &str,
+        platform: &str,
+        now: DateTime<Utc>,
+    ) -> Result<()> {
+        self.exec(&self.q.insert_push_token, (user_id, token, platform, now))
+            .await?;
+        Ok(())
+    }
+
+    /// Forgets a push token: on sign-out, or when FCM says it is no longer registered.
+    pub async fn remove_push_token(&self, user_id: Uuid, token: &str) -> Result<()> {
+        self.exec(&self.q.delete_push_token, (user_id, token))
+            .await?;
+        Ok(())
+    }
+
+    /// The user's app has just fetched the feed.
+    pub async fn mark_synced(&self, user_id: Uuid, now: DateTime<Utc>) -> Result<()> {
+        self.exec(&self.q.update_last_sync, (now, user_id)).await?;
+        Ok(())
+    }
+
+    /// Notifications delivered to the farmer after `since` (at most a day ago).
+    pub async fn notifications_since(&self, farmer_id: Uuid, since: DateTime<Utc>) -> Result<u32> {
+        let today = Utc::now().date_naive();
+        let mut days = vec![today];
+        if since.date_naive() < today {
+            days.push(since.date_naive());
+        }
+        let counts = days.into_iter().map(|day| async move {
+            let rows = self
+                .exec(&self.q.count_notifications, (farmer_id, day, since))
+                .await?
+                .into_rows_result()?;
+            Ok::<_, anyhow::Error>(rows.first_row::<(i64,)>()?.0)
+        });
+        let total: i64 = futures::future::try_join_all(counts)
+            .await?
+            .into_iter()
+            .sum();
+        Ok(u32::try_from(total).unwrap_or(u32::MAX))
+    }
+
+    /// Records a delivered notification: what the rate limit counts.
+    pub async fn record_notification(
+        &self,
+        farmer_id: Uuid,
+        at: DateTime<Utc>,
+        channels: &str,
+        severity: &str,
+        title: &str,
+    ) -> Result<()> {
+        self.exec(
+            &self.q.insert_notification,
+            (
+                farmer_id,
+                at.date_naive(),
+                CqlTimeuuid::from(new_timeuuid()),
+                channels,
+                severity,
+                title,
+            ),
+        )
+        .await?;
         Ok(())
     }
 
