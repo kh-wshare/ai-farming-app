@@ -236,7 +236,6 @@ export default function NewFieldScreen(): JSX.Element {
             {corners.length > 0 && (
               <Button
                 variant="ghost"
-                size="sm"
                 onPress={() => {
                   setCorners(corners.slice(0, -1));
                   setError(null);

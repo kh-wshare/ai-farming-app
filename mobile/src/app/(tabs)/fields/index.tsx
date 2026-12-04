@@ -25,7 +25,7 @@ export default function FieldsTab(): JSX.Element {
       <ScrollView contentContainerClassName="gap-4 px-4 pb-8 pt-2">
         <View className="flex-row items-center justify-between gap-3">
           <Typography.Heading type="h2">{t("home.yourFields")}</Typography.Heading>
-          <Button size="sm" onPress={() => router.push(newFieldHref(farmId))}>
+          <Button onPress={() => router.push(newFieldHref(farmId))}>
             <Button.Label>{t("setup.addField")}</Button.Label>
           </Button>
         </View>

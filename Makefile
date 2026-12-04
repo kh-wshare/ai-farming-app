@@ -5,7 +5,7 @@ ifneq (,$(wildcard .env))
 include .env
 export
 endif
-.PHONY: help install up down schema schema-status seed ingest weather engine api loadsim web mobile test it loadtest loadtest-sweep lint
+.PHONY: help install up down schema schema-status seed ingest weather engine api loadsim web mobile test it loadtest loadtest-sweep lint contrast
 
 help: ## List commands
 	@grep -hE '^[a-z-]+:.*##' $(firstword $(MAKEFILE_LIST)) | awk -F':.*## ' '{printf "  %-10s %s\n", $$1, $$2}'
@@ -56,6 +56,10 @@ test: ## Lint, unit tests and builds, same as CI (no database needed)
 	cd backend && cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace
 	cd web && npm run lint && npm run build
 	cd mobile && npm run lint && npm run typecheck
+	node scripts/check-contrast.mjs
+
+contrast: ## Check theme text contrast (≥ 4.5:1) in web and mobile, light and dark
+	node scripts/check-contrast.mjs
 
 it: ## Integration tests against local ScyllaDB and MQTT (after `make up schema`)
 	cd backend && cargo test --workspace -- --ignored

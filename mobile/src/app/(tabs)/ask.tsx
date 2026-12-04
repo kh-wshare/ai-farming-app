@@ -256,7 +256,7 @@ function SourceChip({ source }: { source: AnswerSource }): JSX.Element {
       <Pressable
         onPress={() => router.push(adviceHref(source))}
         accessibilityRole="link"
-        className="min-h-9 justify-center rounded-full bg-success-soft px-3"
+        className="min-h-11 justify-center rounded-full bg-success-soft px-3"
       >
         <Typography type="body-sm" weight="semibold" className="text-success-soft-foreground">
           {t("ask.advice", { time })}
