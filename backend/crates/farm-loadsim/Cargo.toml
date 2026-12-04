@@ -16,6 +16,10 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 rumqttc.workspace = true
 rand.workspace = true
+# feed-load: signs access tokens like farm-api and calls GET /v1/feed.
+serde.workspace = true
+jsonwebtoken.workspace = true
+reqwest.workspace = true
 
 [lints]
 workspace = true

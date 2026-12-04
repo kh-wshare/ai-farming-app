@@ -5,7 +5,7 @@
 //! downgrades it.
 
 use chrono::{DateTime, Duration, Utc};
-use farm_common::model::{FieldState, ForecastHour, Proposal};
+use farm_common::model::{FieldState, ForecastHour, Proposal, guard};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Verdict {
@@ -20,7 +20,7 @@ pub enum Verdict {
 impl Verdict {
     pub fn label(&self) -> &'static str {
         match self {
-            Verdict::Automate => "automate",
+            Verdict::Automate => guard::AUTOMATE,
             Verdict::AdviseOnly { why } | Verdict::Block { why } => why,
         }
     }
@@ -42,6 +42,8 @@ impl Default for Guard {
 }
 
 impl Guard {
+    /// Runs the checks in the order of [`guard::CHECKS`] and stops at the first that fails; the
+    /// API works out which passed from that order.
     pub fn check(
         &self,
         state: &FieldState,
@@ -55,35 +57,37 @@ impl Guard {
         } = proposal
         else {
             return Verdict::AdviseOnly {
-                why: "not_an_action",
+                why: guard::NOT_AN_ACTION,
             };
         };
 
         if state.max_litres_day > 0.0 && water_used_today + litres > state.max_litres_day {
             return Verdict::Block {
-                why: "daily_water_cap",
+                why: guard::DAILY_WATER_CAP,
             };
         }
         let rain_12h: f32 = forecast.iter().take(12).map(|h| h.rain_mm).sum();
         if rain_12h >= self.rain_block_mm_12h {
             return Verdict::Block {
-                why: "rain_forecast",
+                why: guard::RAIN_FORECAST,
             };
         }
         let stale = state
             .last_reading_at
             .is_none_or(|t| now - t > self.max_data_age);
         if stale {
-            return Verdict::AdviseOnly { why: "stale_data" };
+            return Verdict::AdviseOnly {
+                why: guard::STALE_DATA,
+            };
         }
         if !state.automation_enabled {
             return Verdict::AdviseOnly {
-                why: "automation_off",
+                why: guard::AUTOMATION_OFF,
             };
         }
         if *confidence < state.auto_threshold {
             return Verdict::AdviseOnly {
-                why: "low_confidence",
+                why: guard::LOW_CONFIDENCE,
             };
         }
         Verdict::Automate
@@ -139,7 +143,7 @@ mod tests {
         assert_eq!(
             v,
             Verdict::Block {
-                why: "daily_water_cap"
+                why: guard::DAILY_WATER_CAP
             }
         );
     }
@@ -150,7 +154,12 @@ mod tests {
         let mut s = state(now);
         s.last_reading_at = Some(now - Duration::hours(2));
         let v = Guard::default().check(&s, &[], &irrigate(1200.0, 0.92), 0.0, now);
-        assert_eq!(v, Verdict::AdviseOnly { why: "stale_data" });
+        assert_eq!(
+            v,
+            Verdict::AdviseOnly {
+                why: guard::STALE_DATA
+            }
+        );
     }
 
     #[test]
@@ -160,7 +169,7 @@ mod tests {
         assert_eq!(
             v,
             Verdict::AdviseOnly {
-                why: "low_confidence"
+                why: guard::LOW_CONFIDENCE
             }
         );
     }
@@ -181,7 +190,7 @@ mod tests {
         assert_eq!(
             v,
             Verdict::Block {
-                why: "rain_forecast"
+                why: guard::RAIN_FORECAST
             }
         );
     }

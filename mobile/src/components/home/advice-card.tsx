@@ -1,19 +1,13 @@
 import { Ionicons } from "@expo/vector-icons";
 import { Button, Card, Typography, useThemeColor } from "heroui-native";
-import type { ComponentProps, JSX } from "react";
+import type { JSX } from "react";
 import { View } from "react-native";
 
+import { IconTile, type IoniconName } from "@/components/icon-tile";
+import { adviceLook, adviceTitle, asksToWater, timeuuidTime } from "@/lib/advice";
 import type { FeedItem } from "@/lib/api";
-import { type MessageKey, timeAgo, useI18n } from "@/lib/i18n";
+import { timeAgo, useI18n } from "@/lib/i18n";
 import { useWaterColor } from "@/lib/theme";
-
-type IoniconName = ComponentProps<typeof Ionicons>["name"];
-
-const KIND: Record<NonNullable<FeedItem["kind"]>, { label: MessageKey; icon: IoniconName }> = {
-  irrigation: { label: "advice.irrigation", icon: "water-outline" },
-  pest: { label: "advice.pest", icon: "bug-outline" },
-  fertilizer: { label: "advice.fertilizer", icon: "flask-outline" },
-};
 
 type Props = {
   advice: FeedItem;
@@ -23,43 +17,47 @@ type Props = {
   onDetails: () => void;
 };
 
-/** Today's advice: what to do, why, how much, and the two answers a farmer can give. */
+/**
+ * Today's advice: what to do, why, how much, and the answers a farmer can give. The action has its
+ * own icon and colour, so it can be told apart without reading (NFR-14).
+ */
 export function AdviceCard({ advice, busy, onStart, onLater, onDetails }: Props): JSX.Element {
   const { t, locale } = useI18n();
   const water = useWaterColor();
   const foreground = useThemeColor("foreground");
   const muted = useThemeColor("muted");
-  const kind = KIND[advice.kind ?? "irrigation"];
-  const isWatering = (advice.kind ?? "irrigation") === "irrigation";
+  const look = adviceLook(advice);
+  const title = adviceTitle(advice, (n) => n.toLocaleString(locale));
+  const isWatering = asksToWater(advice);
+  const at = timeuuidTime(advice.created_at) ?? advice.created_at;
 
   return (
     <Card>
       <Card.Body className="gap-4">
-        <View className="flex-row flex-wrap items-center justify-between gap-2">
-          <View className="flex-row items-center gap-1.5 rounded-full bg-water-soft px-3 py-1.5">
-            <Ionicons name={kind.icon} size={16} color={water} />
-            <Typography type="body-sm" weight="semibold" className="text-water">
-              {t(kind.label)}
-            </Typography>
+        <View className="flex-row items-center gap-3">
+          <View accessible accessibilityLabel={t(look.label)}>
+            <IconTile icon={look.icon as IoniconName} tone={look.tone} size="lg" />
           </View>
-          <Typography.Paragraph type="body-sm" color="muted">
-            {t("home.confidentAgo", {
-              percent: Math.round(advice.confidence * 100),
-              ago: timeAgo(advice.created_at, t),
-            })}
-          </Typography.Paragraph>
+          <View className="flex-1 gap-0.5">
+            <Typography.Heading type="h4">
+              {typeof title === "string" ? title : t(title.key, title.params)}
+            </Typography.Heading>
+            <Typography.Paragraph type="body-sm" color="muted">
+              {t("home.confidentAgo", {
+                percent: Math.round(advice.confidence * 100),
+                ago: timeAgo(at, t),
+              })}
+            </Typography.Paragraph>
+          </View>
         </View>
 
-        <View className="gap-1">
-          <Typography.Heading type="h4">{advice.title}</Typography.Heading>
-          <Typography.Paragraph color="muted">{advice.reason}</Typography.Paragraph>
-        </View>
+        <Typography.Paragraph color="muted">{advice.reason}</Typography.Paragraph>
 
         {(advice.litres !== undefined || advice.minutes !== undefined) && (
           <View className="flex-row gap-2">
-            {advice.litres !== undefined && (
+            {advice.litres !== undefined && advice.action !== "wait" && (
               <Fact icon="water-outline" color={water}>
-                {`${advice.litres.toLocaleString(locale)} L`}
+                {`${Math.round(advice.litres).toLocaleString(locale)} L`}
               </Fact>
             )}
             {advice.minutes !== undefined && (

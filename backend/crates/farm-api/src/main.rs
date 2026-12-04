@@ -8,6 +8,7 @@ mod auth;
 mod decisions;
 mod error;
 mod farms;
+mod http_metrics;
 mod push_tokens;
 
 use std::{net::SocketAddr, sync::Arc};
@@ -76,13 +77,19 @@ fn router(state: AppState) -> Router {
         .route("/health", get(|| async { "ok" }))
         .route("/v1/auth/otp", post(auth::routes::request_code))
         .route("/v1/auth/verify", post(auth::routes::verify))
-        .route("/v1/auth/refresh", post(auth::routes::refresh));
+        .route("/v1/auth/refresh", post(auth::routes::refresh))
+        .route_layer(middleware::from_fn(http_metrics::track));
     let signed_in = Router::new()
         .route("/v1/fields/{field_id}/state", get(field_state))
         .route("/v1/feed", get(feed))
+        .route("/v1/decisions/{decision_id}", get(decisions::detail))
         .route(
             "/v1/decisions/{decision_id}/feedback",
             post(decisions::feedback),
+        )
+        .route(
+            "/v1/fields/{field_id}/decisions",
+            get(decisions::field_decisions),
         )
         .route("/v1/push-tokens", post(push_tokens::register))
         .route("/v1/push-tokens/{token}", delete(push_tokens::remove))
@@ -106,7 +113,8 @@ fn router(state: AppState) -> Router {
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_auth,
-        ));
+        ))
+        .route_layer(middleware::from_fn(http_metrics::track));
     public
         .merge(signed_in)
         .layer(CompressionLayer::new())
@@ -308,6 +316,8 @@ mod tests {
                     confidence: 0.8,
                     model_version: "it-1",
                     guard_result: "advise",
+                    action: "wait",
+                    litres: None,
                     title: "No watering needed".into(),
                     reason: "Rain expected".into(),
                     soil_moisture: Some(30.0),
@@ -407,6 +417,8 @@ mod tests {
             reason: clip(&long, FEED_REASON_MAX).into_owned(),
             confidence: 0.123_456_79,
             status: "snoozed".into(),
+            action: Some("irrigate".into()),
+            litres: Some(12_345.679),
         };
         let page = json!({ "items": vec![item; 50] }).to_string();
         assert!(page.len() < 50_000, "feed page is {} bytes", page.len());
@@ -446,6 +458,8 @@ mod tests {
             confidence: 0.9,
             model_version: "it-1",
             guard_result: "advise",
+            action: "irrigate",
+            litres: Some(1200.0),
             title: "Water now: 1200 L".into(),
             reason: "Soil is dry".into(),
             soil_moisture: Some(18.0),
@@ -1361,5 +1375,86 @@ mod tests {
         assert_eq!(status, StatusCode::FORBIDDEN);
         let (status, _) = call(&app, "GET", "/v1/farms", None, None).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ScyllaDB with the schema applied: run `make it`"]
+    async fn explains_a_decision_and_lists_a_fields_history() {
+        let (app, state, raw) = app().await;
+        let (field_id, farmer_id) = (Uuid::new_v4(), Uuid::new_v4());
+        raw.query_unpaged(
+            "INSERT INTO field_state (field_id, farmer_id, crop, stage, thresholds) \
+             VALUES (?, ?, 'rice', 'tillering', {'moisture_low': 25.0, 'moisture_high': 35.0})",
+            (field_id, farmer_id),
+        )
+        .await
+        .expect("insert field_state");
+        let now = Utc::now();
+        // A reading entered by hand two hours before the decision is in its chart.
+        let reading = std::collections::HashMap::from([("soil_moisture".to_owned(), 18.5)]);
+        state
+            .store
+            .insert_reading(
+                farm_common::model::manual_device_id(field_id),
+                now - chrono::Duration::hours(2),
+                &reading,
+                None,
+            )
+            .await
+            .expect("reading");
+        let decision_id = state
+            .store
+            .record_decision(
+                &DecisionRecord {
+                    inputs_json: r#"{"rain_12h_mm":0.4,"water_used_today":300}"#.into(),
+                    output_json:
+                        r#"{"kind":"irrigate","litres":1100,"confidence":0.9,"reason":"Soil is dry"}"#
+                            .into(),
+                    guard_result: "automation_off",
+                    litres: Some(1100.0),
+                    ..irrigate(field_id, farmer_id)
+                },
+                now,
+            )
+            .await
+            .expect("decision");
+        let farmer = token(&state, farmer_id, Role::Farmer);
+        let stranger = token(&state, Uuid::new_v4(), Role::Farmer);
+
+        let detail = format!("/v1/decisions/{decision_id}");
+        let (status, body) = call(&app, "GET", &detail, Some(&farmer), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["action"], "irrigate");
+        assert_eq!(body["litres"], 1100.0);
+        assert_eq!(body["reason"], "Soil is dry");
+        assert_eq!(body["title"], "Water now: 1200 L");
+        assert_eq!(body["status"], "new");
+        assert_eq!(
+            body["checks_passed"],
+            json!(["daily_water_cap", "rain_forecast", "stale_data"])
+        );
+        assert_eq!(body["water_used_today"], 300.0);
+        assert_eq!(body["target"], json!({ "low": 25.0, "high": 35.0 }));
+        assert_eq!(
+            body["moisture_24h"].as_array().map(Vec::len),
+            Some(1),
+            "{body}"
+        );
+        assert_eq!(body["moisture_24h"][0]["pct"], 18.5);
+        let (status, _) = call(&app, "GET", &detail, Some(&stranger), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "not in their feed");
+
+        // The feed carries the action for the app's icons.
+        let (_, feed) = call(&app, "GET", "/v1/feed", Some(&farmer), None).await;
+        assert_eq!(feed["items"][0]["action"], "irrigate", "{feed}");
+        assert_eq!(feed["items"][0]["litres"], 1100.0);
+
+        let history = format!("/v1/fields/{field_id}/decisions?limit=5");
+        let (status, body) = call(&app, "GET", &history, Some(&farmer), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["items"].as_array().map(Vec::len), Some(1), "{body}");
+        assert_eq!(body["items"][0]["decision_id"], decision_id.to_string());
+        let (status, _) = call(&app, "GET", &history, Some(&stranger), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }

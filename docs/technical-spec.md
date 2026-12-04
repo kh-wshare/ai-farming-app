@@ -307,6 +307,8 @@ CREATE TABLE farm.feed_by_farmer (
   reason      text,
   confidence  float,
   status      text,                            -- new | accepted | rejected | snoozed
+  action      text,                            -- irrigate | auto | wait (V008): the app's icon
+  litres      float,
   PRIMARY KEY (farmer_id, created_at)
 ) WITH CLUSTERING ORDER BY (created_at DESC)
   AND default_time_to_live = 7776000;         -- 90 days
@@ -374,6 +376,8 @@ CREATE TABLE farm.valve_commands (field_id uuid, month text, cmd_id timeuuid, de
 | Q10 | Loop (pest) | `SELECT * FROM outbreaks_by_region WHERE region_id=? AND week=?` | region_id, week | LOCAL_ONE | < 5 ms |
 | Q11 | API | `SELECT * FROM feed_by_farmer WHERE farmer_id=? LIMIT 20` (paged) | farmer_id | LOCAL_ONE | < 5 ms |
 | Q12 | API | `UPDATE decision_log USING TTL ? SET feedback=?, ... WHERE field_id=? AND month=? AND decision_id=?`, `UPDATE feed_by_farmer USING TTL ? SET status=? WHERE farmer_id=? AND created_at=?`, and the field's hold in `field_state`. The TTL is what the row has left, so the answer does not outlive it | field_id, month / farmer_id / field_id | LOCAL_QUORUM | < 3 ms |
+| Q17 | API | `SELECT field_id, decision_id, title, reason, status FROM feed_by_farmer WHERE farmer_id=? AND created_at=?`, then `SELECT ... FROM decision_log WHERE field_id=? AND month=? AND decision_id=?` and Q4 for the field's soil sensors and manual readings (decision detail) | farmer_id / field_id, month / device_id, day | LOCAL_ONE | < 5 ms |
+| Q18 | API | `SELECT ... FROM decision_log WHERE field_id=? AND month=? LIMIT ?` for this month, then the last (a field's history) | field_id, month | LOCAL_ONE | < 5 ms |
 | Q13 | Weather fan-out | `SELECT field_id FROM fields_by_cell WHERE grid_cell=?` | grid_cell | LOCAL_ONE | < 5 ms |
 | Q14 | Weather puller | `SELECT grid_cell FROM weather_cells WHERE shard=?` (16 shards, hourly) | shard | LOCAL_ONE | < 5 ms |
 | Q15 | Loop (hourly) | `SELECT device_id, kind FROM devices_by_field WHERE field_id=?` and `SELECT area_ha FROM fields_by_farm WHERE farm_id=? AND field_id=?` | field_id / farm_id | LOCAL_ONE | < 5 ms |
@@ -415,6 +419,8 @@ Driver settings: token-aware + shard-aware load balancing, prepared statements c
 | POST | `/v1/fields/{field_id}/readings` | Manual reading (no sensor) | farmer |
 | GET | `/v1/feed?cursor=` | Recommendations feed (paged, < 50 KB). Fetching it marks the app as synced | farmer, manager |
 | POST / DELETE | `/v1/push-tokens`, `/v1/push-tokens/{token}` | Register (or renew) / remove this phone's FCM token: at sign-in and every start / at sign-out | farmer, manager, agronomist |
+| GET | `/v1/decisions/{decision_id}` | A decision from the caller's feed: action, litres, reason, the safety checks it passed (the guard runs them in a fixed order and stores the one that stopped it), rain and water used, the field's target band and hourly soil moisture for the 24 h before it | farmer, manager |
+| GET | `/v1/fields/{field_id}/decisions?limit=` | A field's decisions from this month and the last, newest first (limit ≤ 50) | farmer, manager, agronomist |
 | POST | `/v1/decisions/{decision_id}/feedback` | `{"action": "accept" \| "reject" \| "snooze", "note": "..."}` | farmer, manager |
 | POST | `/v1/decisions/{decision_id}/override` | Agronomist override with note | agronomist |
 | POST | `/v1/fields/{field_id}/photos` | Leaf photo → 202 + job id; result via push and `/v1/jobs/{id}` | farmer |
@@ -601,7 +607,7 @@ Sensor data per day = rows/s × 86,400 × 100 B
 
 **Release gate:** load test at 2× current production loop count with DB p99 read < 5 ms / write < 3 ms and loop p99 < 2 s; p99 may not rise more than 20% versus the previous release.
 
-**Simulated traffic.** `farm-loadsim` spreads each round of readings evenly over the interval (real sensors are not synchronised) and lets each sensor's moisture drift slowly, so decisions change about as often as in a field. With valves on, every field gets one and `valve-sim` answers each command with `done`. The engine and ingest export `db_query_seconds{op="read"|"write"}`, timed around every prepared statement, for the DB gates.
+**Simulated traffic.** `farm-loadsim` spreads each round of readings evenly over the interval (real sensors are not synchronised) and lets each sensor's moisture drift slowly, so decisions change about as often as in a field. With valves on, every field gets one and `valve-sim` answers each command with `done`. The engine and ingest export `db_query_seconds{op="read"|"write"}`, timed around every prepared statement, for the DB gates. After the readings, `feed-load` calls `GET /v1/feed` for the simulated farmers (each simulated field is its own farmer) and the run fails if p95 is over 300 ms (NFR-03).
 
 ## 13. Monitoring and SLOs
 
@@ -609,7 +615,7 @@ Sensor data per day = rows/s × 86,400 × 100 B
 | --- | --- | --- |
 | Decision freshness | Reading → decision written, p99 | < 2 s, 99.5% of 5-min windows |
 | DB latency | Scylla read / write p99 per shard | < 5 ms / < 3 ms |
-| API latency | p95 per route | < 300 ms |
+| API latency | p95 per route (`http_request_duration_seconds{route}`) | < 300 ms |
 | Availability | Successful API requests | 99.9% monthly |
 | Alert delivery | Severe weather alerts delivered | 100% within 60 s |
 

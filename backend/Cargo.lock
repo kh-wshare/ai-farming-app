@@ -621,8 +621,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "jsonwebtoken",
  "rand 0.9.5",
+ "reqwest",
  "rumqttc",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",

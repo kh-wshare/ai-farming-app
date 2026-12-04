@@ -125,6 +125,41 @@ impl Proposal {
 }
 
 /// Number of NATS wake shards. Keep in sync between ingest and engine.
+/// The safety guard's results (farm-engine `safety.rs`, tech spec §3.6), stored in
+/// `decision_log.guard_result`.
+pub mod guard {
+    /// Every check passed and automation is on: the decision became a valve command.
+    pub const AUTOMATE: &str = "automate";
+    /// A wait proposal: there is nothing to check.
+    pub const NOT_AN_ACTION: &str = "not_an_action";
+    pub const DAILY_WATER_CAP: &str = "daily_water_cap";
+    pub const RAIN_FORECAST: &str = "rain_forecast";
+    pub const STALE_DATA: &str = "stale_data";
+    pub const AUTOMATION_OFF: &str = "automation_off";
+    pub const LOW_CONFIDENCE: &str = "low_confidence";
+
+    /// The checks in the order the guard runs them. It stops at the first that fails and stores
+    /// that one's name, so the ones before it passed.
+    pub const CHECKS: [&str; 5] = [
+        DAILY_WATER_CAP,
+        RAIN_FORECAST,
+        STALE_DATA,
+        AUTOMATION_OFF,
+        LOW_CONFIDENCE,
+    ];
+
+    /// The checks a decision passed, from its stored guard result.
+    pub fn passed(result: &str) -> &'static [&'static str] {
+        if result == AUTOMATE {
+            return &CHECKS;
+        }
+        match CHECKS.iter().position(|c| *c == result) {
+            Some(i) => &CHECKS[..i],
+            None => &[],
+        }
+    }
+}
+
 pub const WAKE_SHARDS: u32 = 1024;
 
 /// Shard a field's wake events go to.
@@ -147,6 +182,18 @@ pub fn wake_shard(field_id: Uuid) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guard_checks_before_the_failing_one_passed() {
+        assert_eq!(guard::passed(guard::AUTOMATE), guard::CHECKS);
+        assert_eq!(guard::passed(guard::DAILY_WATER_CAP), [] as [&str; 0]);
+        assert_eq!(
+            guard::passed(guard::STALE_DATA),
+            [guard::DAILY_WATER_CAP, guard::RAIN_FORECAST]
+        );
+        assert!(guard::passed(guard::NOT_AN_ACTION).is_empty());
+        assert!(guard::passed("something_new").is_empty());
+    }
 
     #[test]
     fn reading_payload_parses_device_json() {
