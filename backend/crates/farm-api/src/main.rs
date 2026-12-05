@@ -576,6 +576,7 @@ mod tests {
             auto_threshold: 0.85,
             max_litres_day: 4000.0,
             thresholds: (0..20).map(|i| (format!("threshold_{i}"), 25.0)).collect(),
+            weather_alerts: Default::default(),
         };
         let state = serde_json::to_string(&state).expect("json");
         assert!(state.len() < 50_000, "field state is {} bytes", state.len());

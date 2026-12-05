@@ -168,7 +168,7 @@ Each iteration is an **evaluation**. When an evaluation produces a new recommend
 - SMS (Twilio) too when the alert is severe, the app has not fetched the feed for 6 hours (`users.last_sync_at`), there is no push token, or every push failed;
 - at most `NOTIFY_MAX_PER_HOUR` (6) normal notifications per farmer per hour, counted in `notifications_by_farmer` (30-day TTL). Over the limit a notification is dropped; the advice is still in the feed. Severe alerts (a valve that does not answer) are always sent;
 - a push token belongs to the last user who registered it (`push_token_owner`, V009): registering a token another user holds takes it from them, so a phone signed out with an expired session (which cannot remove its token) stops getting that user's notifications once someone else signs in on it;
-- each delivered notification is recorded with its kind (`advice` or `valve`), field, title and body (V011). `GET /v1/alerts` lists the last 7 days of them, newest first, reading one day's partition at a time. The app's Alerts list shows the ones that are not advice, since advice is in the feed already;
+- each delivered notification is recorded with its kind (`advice`, `valve` or `weather`), field, title and body (V011). `GET /v1/alerts` lists the last 7 days of them, newest first, reading one day's partition at a time. The app's Alerts list shows the ones that are not advice, since advice is in the feed already;
 - FCM's "unregistered" answer deletes the token. Metrics: `notifications_total{channel}`, `notifications_dropped_total{reason}`, `notification_errors_total{channel}`.
 
 While a hold is on, the loop counts a proposal of that kind as an evaluation and does not record it, notify or command a valve, even on a Feedback wake. An answer to an older decision is stored but leaves the hold alone. A decision's `month` is taken from its timeuuid, so the API finds the decision's partition from the id alone.
@@ -215,6 +215,23 @@ Pest and disease outbreaks are shared by **region**: the whole-degree square a f
 - **The map.** `GET /v1/outbreaks?weeks=4` reads, for each region the agronomist's fields are in, the last 1–12 weeks (one partition per region and week, Q10). Reports on farms the agronomist advises come with the field, farm and note, at the field's middle. Others are placed at the middle of their 0.1° cell (about 11 km) with no field, farm or note, so the map does not show where another farmer's field is.
 - **Not yet.** The decision loop does not read outbreaks yet (raising nearby fields' risk is part of the pest loop, UC-2), and a field near a region's edge does not see the region next to it.
 
+### 3.9 Severe weather (UC-4)
+
+Severe weather is read from each cell's forecast (`farm_common::weather::severe`), over the next 48 hours, one alert per kind:
+
+| Kind | Severe when (any hour in the next 48 h) |
+| --- | --- |
+| `storm` | wind ≥ 50 km/h, or a thunderstorm (WMO code 95, 96 or 99; 96 and 99 with hail) |
+| `heavy_rain` | ≥ 50 mm in any 24 hours, or ≥ 20 mm in one hour |
+| `heat` | ≥ 38 °C |
+
+1. **Fan-out.** When a new forecast brings a kind of severe weather the cell's previous forecast did not have, the weather puller wakes the loops of every field in the cell (Q13, `wake.<shard>`, reason `weather`) at once instead of waiting for their 15-minute timer.
+2. **Each loop** checks its forecast every iteration, before and apart from its advice. For severe weather its farmer has not been told about, it records a `weather_alert` decision (`decision_log`, `model_version` `weather-alerts@1.0.0`, `guard_result` `not_an_action`), puts it in the feed (action `weather`), counts it in `field_counters.alerts_sent`, and sends a **severe** notification (kind `weather`: push and SMS, never rate-limited, §3.5). It does not change `last_decision`, so the field's advice goes on as before.
+3. **Once per event.** `field_state.weather_alerts` (V014) holds, per kind, when the event the farmer was told about ends. The same storm still forecast an hour later is not told again; a storm forecast to start after that one ended is.
+4. **The message** (`farm_models::weather::advise`) names what is coming and when ("Storm and heavy rain in 5 h"), its peak (mm in 24 h, km/h, °C) and what to do for the field's crop: stop watering and open outlets before heavy rain, tie down covers and stay out of the field in lightning, keep 3–5 cm of water in a rice paddy in extreme heat, no spraying or fertilising. Confidence falls with lead time: 0.9 within 12 h, 0.8 within 24 h, 0.7 after.
+
+`weather_alert_seconds` measures UC-4's 60 s: from the forecast being stored to the alert handed to the notifier, on the puller's wake. `weather_alerts_total{kind}` counts alerts. Not yet: the alert text is English only (the app shows the server's title), and an event that gets worse is not told again.
+
 ## 4. Data model (CQL)
 
 The tables below are applied by `farm-migrate` from `schema/V###__name.cql` (see `schema/README.md`). Migration files name tables without a keyspace; they are applied inside `SCYLLA_KEYSPACE`. Each applied file is recorded in `schema_migrations` with its checksum, and every service refuses to start if a migration is missing.
@@ -251,7 +268,8 @@ CREATE TABLE farm.field_state (
   model_version      text,
   hold_kind          text,          -- advice held back after reject / snooze (§3.5, V006)
   hold_until         timestamp,
-  hold_repeat        boolean        -- snooze: give the advice again when the hold ends
+  hold_repeat        boolean,       -- snooze: give the advice again when the hold ends
+  weather_alerts     map<text, timestamp>  -- severe weather told: kind -> event end (§3.9, V014)
 );
 
 -- Raw sensor time series. Day bucket bounds partition size (§8.5).
@@ -410,7 +428,7 @@ CREATE TABLE farm.decision_overrides (field_id uuid, decision_id timeuuid, agron
 | Q12 | API | `UPDATE decision_log USING TTL ? SET feedback=?, ... WHERE field_id=? AND month=? AND decision_id=?`, `UPDATE feed_by_farmer USING TTL ? SET status=? WHERE farmer_id=? AND created_at=?`, and the field's hold in `field_state`. The TTL is what the row has left, so the answer does not outlive it | field_id, month / farmer_id / field_id | LOCAL_QUORUM | < 3 ms |
 | Q17 | API | `SELECT field_id, decision_id, title, reason, status FROM feed_by_farmer WHERE farmer_id=? AND created_at=?`, then `SELECT ... FROM decision_log WHERE field_id=? AND month=? AND decision_id=?` and Q4 for the field's soil sensors and manual readings (decision detail) | farmer_id / field_id, month / device_id, day | LOCAL_ONE | < 5 ms |
 | Q18 | API | `SELECT ... FROM decision_log WHERE field_id=? AND month=? LIMIT ?` for this month, then the last (a field's history) | field_id, month | LOCAL_ONE | < 5 ms |
-| Q13 | Weather fan-out | `SELECT field_id FROM fields_by_cell WHERE grid_cell=?` | grid_cell | LOCAL_ONE | < 5 ms |
+| Q13 | Weather fan-out | `SELECT field_id FROM fields_by_cell WHERE grid_cell=?`, when the forecast changes or brings severe weather (§3.9) | grid_cell | LOCAL_ONE | < 5 ms |
 | Q14 | Weather puller | `SELECT grid_cell FROM weather_cells WHERE shard=?` (16 shards, hourly) | shard | LOCAL_ONE | < 5 ms |
 | Q15 | Loop (hourly) | `SELECT device_id, kind FROM devices_by_field WHERE field_id=?` and `SELECT area_ha FROM fields_by_farm WHERE farm_id=? AND field_id=?` | field_id / farm_id | LOCAL_ONE | < 5 ms |
 | Q16 | Loop | `SELECT water_litres FROM field_counters WHERE field_id=? AND day=?` (daily water cap) | field_id, day | LOCAL_QUORUM | < 5 ms |
@@ -665,7 +683,7 @@ Sensor data per day = rows/s × 86,400 × 100 B
 | DB latency | Scylla read / write p99 per shard | < 5 ms / < 3 ms |
 | API latency | p95 per route (`http_request_duration_seconds{route}`) | < 300 ms |
 | Availability | Successful API requests | 99.9% monthly |
-| Alert delivery | Severe weather alerts delivered | 100% within 60 s |
+| Alert delivery | Severe weather alerts handed to the notifier after the forecast is stored (`weather_alert_seconds`) | 100% within 60 s |
 
 Dashboards: Scylla Monitoring Stack (per-shard latency, compactions, hot partitions, cache hit rate), engine (loops owned per worker, iteration latency histogram, wake backlog, semaphore wait time, model latency, guard blocks), ingest (msgs/s, de-dup rate, write latency), API (RED metrics per route), notifier (sends/s, failures by channel).
 

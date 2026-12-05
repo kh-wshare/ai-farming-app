@@ -12,3 +12,7 @@ test("valve alerts are device alerts; advice is left to the feed", () => {
   assert.equal(alertCategory({ kind: "", severity: "normal" }), null, "advice before V011");
   assert.equal(alertCategory({ kind: "outbreak", severity: "normal" }), "fields", "a newer kind");
 });
+
+test("severe weather alerts go under Weather", () => {
+  assert.equal(alertCategory({ kind: "weather", severity: "severe" }), "weather");
+});

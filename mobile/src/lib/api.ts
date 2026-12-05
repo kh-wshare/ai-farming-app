@@ -6,7 +6,8 @@ import type { SessionRefresher } from "./session-refresh";
 
 /** What a feed item asks for: water now, watered automatically, or no watering needed. */
 /** `agronomist`: advice an agronomist changed (FR-15); its title is their text. */
-export type FeedAction = "irrigate" | "auto" | "wait" | "agronomist";
+/** `weather`: severe weather coming (UC-4); the title and reason say what and what to do. */
+export type FeedAction = "irrigate" | "auto" | "wait" | "agronomist" | "weather";
 
 export type FeedItem = {
   /** A timeuuid: the item's time is in it (advice.ts `timeuuidTime`). */

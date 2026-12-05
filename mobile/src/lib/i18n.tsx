@@ -104,6 +104,7 @@ const en = {
   "home.queuedBody": "It will be sent when you are back online.",
 
   "advice.title.irrigation": "Irrigation advice",
+  "advice.title.weather": "Severe weather",
   "advice.title.pest": "Pest advice",
   "advice.title.fertilizer": "Fertilizer advice",
   "advice.waterNow": "Water now: {litres} L",
@@ -124,6 +125,7 @@ const en = {
   "advice.action.auto": "Watering automatically",
   "advice.action.wait": "No watering needed",
   "advice.action.agronomist": "From your agronomist",
+  "advice.action.weather": "Severe weather",
   "advice.autoWatering": "Watering automatically: {litres} L",
   "advice.noWater": "No watering needed",
   "advice.reason.moisture": "Soil moisture is {percent}%.",
@@ -415,6 +417,7 @@ const km: Messages = {
   "home.queuedBody": "វានឹងត្រូវផ្ញើ នៅពេលអ្នកមានអ៊ីនធឺណិតវិញ។",
 
   "advice.title.irrigation": "ដំបូន្មានស្រោចស្រព",
+  "advice.title.weather": "អាកាសធាតុធ្ងន់ធ្ងរ",
   "advice.title.pest": "ដំបូន្មានអំពីសត្វល្អិត",
   "advice.title.fertilizer": "ដំបូន្មានអំពីជី",
   "advice.waterNow": "ស្រោចទឹកឥឡូវ៖ {litres} លីត្រ",
@@ -434,6 +437,7 @@ const km: Messages = {
   "advice.action.auto": "កំពុងស្រោចទឹកដោយស្វ័យប្រវត្តិ",
   "advice.action.wait": "មិនចាំបាច់ស្រោចទឹក",
   "advice.action.agronomist": "ពីអ្នកជំនាញកសិកម្មរបស់អ្នក",
+  "advice.action.weather": "អាកាសធាតុធ្ងន់ធ្ងរ",
   "advice.autoWatering": "កំពុងស្រោចទឹកដោយស្វ័យប្រវត្តិ៖ {litres} លីត្រ",
   "advice.noWater": "មិនចាំបាច់ស្រោចទឹក",
   "advice.reason.moisture": "សំណើមដីគឺ {percent}%។",

@@ -13,6 +13,8 @@ export function alertCategory(a: Pick<Alert, "kind" | "severity">): AlertCategor
       return null;
     case "valve":
       return "devices";
+    case "weather":
+      return "weather";
     case "":
       return a.severity === "severe" ? "devices" : null;
     default:

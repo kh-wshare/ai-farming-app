@@ -46,6 +46,17 @@ test("titles are in the farmer's language, older items keep the server's", () =>
     "Skip watering today"
   );
   assert.equal(adviceTitle({ title: "Water now: 900 L" }, n), "Water now: 900 L");
+  assert.equal(
+    adviceTitle({ action: "weather", title: "Heavy rain in 9 h" }, n),
+    "Heavy rain in 9 h"
+  );
+});
+
+test("severe weather has its own look and asks for no watering", () => {
+  const look = adviceLook({ action: "weather" });
+  assert.equal(look.label, "advice.action.weather");
+  assert.equal(look.icon, "thunderstorm");
+  assert.equal(asksToWater({ action: "weather" }), false);
 });
 
 function detail(over: Partial<DecisionDetail> = {}): DecisionDetail {

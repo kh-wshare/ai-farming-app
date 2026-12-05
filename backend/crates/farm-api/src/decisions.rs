@@ -17,7 +17,9 @@ use axum::{
 };
 use chrono::{DateTime, Datelike, Duration, Utc};
 use farm_common::{
-    db::{Feedback, HoldChange, LoggedDecision, ReviewItem, month_key, timeuuid_time},
+    db::{
+        Feedback, HoldChange, LoggedDecision, ReviewItem, WEATHER_ALERT, month_key, timeuuid_time,
+    },
     model::{FieldState, Hold, Proposal, guard, manual_device_id},
 };
 use serde::{Deserialize, Serialize};
@@ -193,14 +195,20 @@ struct Inputs {
     water_used_today: Option<f32>,
 }
 
+/// What `decision_log.output` holds for a weather alert.
+#[derive(Deserialize)]
+struct AlertOutput {
+    reason: String,
+}
+
 /// A decision as the app shows it.
 #[derive(Debug, Serialize)]
 pub struct DecisionView {
     decision_id: Uuid,
     decided_at: Option<DateTime<Utc>>,
     kind: String,
-    /// `irrigate` (water now), `auto` (watered automatically), `wait`, or `other` for a
-    /// proposal this API does not know.
+    /// `irrigate` (water now), `auto` (watered automatically), `wait`, `weather` (a severe
+    /// weather alert, UC-4), or `other` for a proposal this API does not know.
     action: &'static str,
     litres: Option<f32>,
     confidence: f32,
@@ -227,15 +235,24 @@ impl DecisionView {
             .as_deref()
             .and_then(|i| serde_json::from_str(i).ok())
             .unwrap_or_default();
-        let (action, litres, reason) = match proposal {
-            Some(Proposal::Irrigate { litres, reason, .. })
-                if log.guard_result == guard::AUTOMATE =>
-            {
-                ("auto", Some(litres), reason)
-            }
-            Some(Proposal::Irrigate { litres, reason, .. }) => ("irrigate", Some(litres), reason),
-            Some(Proposal::Wait { reason, .. }) => ("wait", None, reason),
-            None => ("other", None, String::new()),
+        let alert = (log.kind == WEATHER_ALERT)
+            .then_some(log.output.as_deref())
+            .flatten()
+            .and_then(|o| serde_json::from_str::<AlertOutput>(o).ok());
+        let (action, litres, reason) = match (alert, proposal) {
+            (Some(a), _) => ("weather", None, a.reason),
+            (None, proposal) => match proposal {
+                Some(Proposal::Irrigate { litres, reason, .. })
+                    if log.guard_result == guard::AUTOMATE =>
+                {
+                    ("auto", Some(litres), reason)
+                }
+                Some(Proposal::Irrigate { litres, reason, .. }) => {
+                    ("irrigate", Some(litres), reason)
+                }
+                Some(Proposal::Wait { reason, .. }) => ("wait", None, reason),
+                None => ("other", None, String::new()),
+            },
         };
         Self {
             decision_id: log.decision_id,
@@ -529,6 +546,20 @@ mod tests {
             DecisionView::new(&log("{}", guard::AUTOMATE)).action,
             "other"
         );
+
+        // A severe weather alert (UC-4) shows its advice as the reason.
+        let alert = LoggedDecision {
+            kind: WEATHER_ALERT.into(),
+            ..log(
+                r#"{"kind":"weather_alert","alerts":[],"title":"Storm in 3 h","reason":"Wind up to 60 km/h."}"#,
+                guard::NOT_AN_ACTION,
+            )
+        };
+        let v = DecisionView::new(&alert);
+        assert_eq!(
+            (v.action, v.litres, v.reason.as_str()),
+            ("weather", None, "Wind up to 60 km/h.")
+        );
     }
 
     #[test]
@@ -564,6 +595,7 @@ mod tests {
             auto_threshold: 0.85,
             max_litres_day: 0.0,
             thresholds: Default::default(),
+            weather_alerts: Default::default(),
         }
     }
 

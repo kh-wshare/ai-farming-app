@@ -3,6 +3,7 @@
 //! * [`config`]    – typed configuration loaded from environment variables
 //! * [`model`]     – domain types shared by ingest, engine and API
 //! * [`grid`]      – weather grid cells shared by the API and the weather puller
+//! * [`weather`]   – severe weather in a forecast (UC-4)
 //! * [`db`]        – ScyllaDB session + prepared statements (single-partition queries only)
 //! * [`messaging`] – authenticated NATS connection
 //! * [`schema`]    – versioned migrations from `schema/` and the startup check
@@ -15,6 +16,7 @@ pub mod messaging;
 pub mod model;
 pub mod schema;
 pub mod telemetry;
+pub mod weather;
 
 pub use config::{
     AppEnv, AuthConfig, Config, FcmConfig, NotifyConfig, OtpDelivery, PushConfig, SchemaConfig,

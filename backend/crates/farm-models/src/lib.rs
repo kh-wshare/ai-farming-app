@@ -6,6 +6,7 @@
 //! fails or times out (tech spec §7).
 
 pub mod agronomy;
+pub mod weather;
 
 use chrono::NaiveDate;
 use farm_common::model::{FieldState, ForecastHour, Proposal};
@@ -194,6 +195,7 @@ mod tests {
             auto_threshold: 0.85,
             max_litres_day: 4000.0,
             thresholds: HashMap::new(),
+            weather_alerts: Default::default(),
         }
     }
 
