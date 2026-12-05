@@ -5,6 +5,9 @@
 //! * `GET /v1/outbreaks?weeks=4`: outbreaks in the regions of the agronomist's fields, newest
 //!   first, for the dashboard's map.
 //!
+//! A report wakes the loops of every field in its region, which warn farmers growing the same
+//! crop (card #30, [`farm_common::outbreak`]).
+//!
 //! A region is a whole-degree square ([`region_of`]). Reports from other farms are placed at
 //! the middle of their field's 0.1° weather cell (about 11 km) and carry no field, farm or note,
 //! so a map does not reveal where another farmer's field is.
@@ -18,10 +21,13 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
 };
-use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use chrono::{DateTime, Utc};
 use farm_common::{
+    Store,
     db::{new_timeuuid, prepare, timeuuid_time},
-    grid::{cell_center, cell_for, region_of},
+    grid::{cell_center, cell_for, region_cells, region_of},
+    model::{WakeEvent, WakeReason, wake_shard},
+    outbreak::{iso_week, recent_weeks},
 };
 use futures::future::try_join_all;
 use scylla::{
@@ -59,19 +65,6 @@ impl LatLon {
     }
 }
 
-/// The ISO week a date is in, as `outbreaks_by_region.week` keys it: `"2026-W49"`.
-pub fn iso_week(day: NaiveDate) -> String {
-    let w = day.iso_week();
-    format!("{}-W{:02}", w.year(), w.week())
-}
-
-/// `weeks` week keys, this week first.
-fn recent_weeks(today: NaiveDate, weeks: u32) -> Vec<String> {
-    (0..weeks)
-        .map(|i| iso_week(today - chrono::Duration::weeks(i64::from(i))))
-        .collect()
-}
-
 /// One row of `outbreaks_by_region`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Report {
@@ -80,6 +73,8 @@ pub struct Report {
     pub reported_at: Uuid,
     pub field_id: Option<Uuid>,
     pub pest: String,
+    /// The field's crop: only farmers growing it are warned.
+    pub crop: String,
     pub confidence: f32,
     pub grid_cell: String,
     pub source: String,
@@ -105,10 +100,10 @@ impl OutbreakStore {
         let q = Statements {
             insert: prepare(s, t, Consistency::LocalQuorum, true,
                 "INSERT INTO outbreaks_by_region (region_id, week, reported_at, field_id, pest, \
-                 confidence, grid_cell, source, reported_by, note) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").await?,
+                 crop, confidence, grid_cell, source, reported_by, note) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").await?,
             list: prepare(s, t, Consistency::LocalOne, true,
-                "SELECT reported_at, field_id, pest, confidence, grid_cell, source, note \
+                "SELECT reported_at, field_id, pest, crop, confidence, grid_cell, source, note \
                  FROM outbreaks_by_region WHERE region_id = ? AND week = ? LIMIT ?").await?,
         };
         Ok(Self { session, q: Arc::new(q) })
@@ -124,6 +119,7 @@ impl OutbreakStore {
                     CqlTimeuuid::from(r.reported_at),
                     r.field_id,
                     r.pest.as_str(),
+                    r.crop.as_str(),
                     r.confidence,
                     r.grid_cell.as_str(),
                     r.source.as_str(),
@@ -141,6 +137,7 @@ impl OutbreakStore {
             CqlTimeuuid,
             Option<Uuid>,
             Option<String>,
+            Option<String>,
             Option<f32>,
             Option<String>,
             Option<String>,
@@ -153,13 +150,14 @@ impl OutbreakStore {
             .into_rows_result()?;
         let mut out = Vec::new();
         for r in rows.rows::<Row>()? {
-            let (id, field_id, pest, confidence, grid_cell, source, note) = r?;
+            let (id, field_id, pest, crop, confidence, grid_cell, source, note) = r?;
             out.push(Report {
                 region_id: region_id.to_owned(),
                 week: week.to_owned(),
                 reported_at: id.into(),
                 field_id,
                 pest: pest.unwrap_or_default(),
+                crop: crop.unwrap_or_default(),
                 confidence: confidence.unwrap_or_default(),
                 grid_cell: grid_cell.unwrap_or_default(),
                 source: source.unwrap_or_default(),
@@ -179,6 +177,8 @@ pub struct Outbreak {
     week: String,
     reported_at: Option<DateTime<Utc>>,
     pest: String,
+    /// Empty on reports from before V015.
+    crop: String,
     /// 0–1; 1 when an agronomist confirmed it.
     confidence: f32,
     source: String,
@@ -213,6 +213,7 @@ fn present(r: Report, farms: &[AdvisedFarm]) -> Outbreak {
         region_id: r.region_id,
         week: r.week,
         pest: r.pest,
+        crop: r.crop,
         confidence: r.confidence,
         source: r.source,
         location: cell,
@@ -335,6 +336,7 @@ pub async fn report(
         reported_at,
         field_id: Some(field_id),
         pest: pest.to_owned(),
+        crop: state.crop.clone(),
         confidence: 1.0,
         grid_cell: state.grid_cell.clone(),
         source: "agronomist".into(),
@@ -343,23 +345,51 @@ pub async fn report(
     app.outbreaks.record(&r, user.user_id).await?;
     metrics::counter!("outbreaks_reported_total", "source" => "agronomist").increment(1);
     tracing::info!(%field_id, region = %r.region_id, agronomist_id = %user.user_id, "outbreak reported");
+    if let Some(nats) = app.nats.clone() {
+        // Their loops also read the region hourly: a failed wake only delays the warnings.
+        tokio::spawn(wake_region(app.store.clone(), nats, r.region_id.clone()));
+    }
     let farms = advised_farms(&app, user.user_id).await?;
     Ok((StatusCode::CREATED, Json(present(r, &farms))))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn weeks_are_iso_weeks() {
-        let d = |s: &str| s.parse::<NaiveDate>().expect("date");
-        assert_eq!(iso_week(d("2026-12-04")), "2026-W49");
-        // 1 Jan 2027 is a Friday: still in 2026's last week.
-        assert_eq!(iso_week(d("2027-01-01")), "2026-W53");
-        assert_eq!(
-            recent_weeks(d("2026-12-04"), 3),
-            ["2026-W49", "2026-W48", "2026-W47"]
-        );
+/// Wakes the loop of every field in `region` (its 100 cells, Q13) with
+/// [`WakeReason::Outbreak`], so they read the new report now rather than within the hour.
+async fn wake_region(store: Store, nats: async_nats::Client, region: String) {
+    let cells = region_cells(&region);
+    let lists = futures::future::join_all(cells.iter().map(|c| store.fields_in_cell(c))).await;
+    let now = Utc::now();
+    let (mut woken, mut failed) = (0usize, 0usize);
+    for list in lists {
+        let fields = match list {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!(%region, error = %format!("{e:#}"), "cannot list a cell's fields");
+                failed += 1;
+                continue;
+            }
+        };
+        for field_id in fields {
+            let event = WakeEvent {
+                field_id,
+                reason: WakeReason::Outbreak,
+                ts: now,
+            };
+            let Ok(payload) = serde_json::to_vec(&event) else {
+                continue;
+            };
+            match nats
+                .publish(format!("wake.{}", wake_shard(field_id)), payload.into())
+                .await
+            {
+                Ok(()) => woken += 1,
+                Err(e) => {
+                    tracing::warn!(%field_id, error = %e, "could not wake the field's loop");
+                    failed += 1;
+                }
+            }
+        }
     }
+    metrics::counter!("outbreak_wakes_total").increment(woken as u64);
+    tracing::info!(%region, woken, failed, "woke the region's loops for an outbreak");
 }

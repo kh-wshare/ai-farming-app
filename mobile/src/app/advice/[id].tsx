@@ -135,10 +135,13 @@ function AdviceDetail({ advice, isSample, detail: live }: Props): JSX.Element {
   const sample = isSample ? SAMPLE_ADVICE_DETAIL : null;
   const field = useFieldSummary(advice.field_id);
   const title = adviceTitle(advice, (n) => n.toLocaleString(locale));
-  // Severe weather (UC-4) is not about soil moisture: no moisture reasons, chart or automation.
+  // Severe weather (UC-4) and pests nearby (card #30) are not about soil moisture: no moisture
+  // reasons, chart or automation.
   const isWeather = advice.action === "weather";
-  const why: Reason[] = live && !isWeather ? reasons(live) : [];
-  const chart = isWeather
+  const isOutbreak = advice.action === "outbreak";
+  const isAlert = isWeather || isOutbreak;
+  const why: Reason[] = live && !isAlert ? reasons(live) : [];
+  const chart = isAlert
     ? null
     : sample
       ? { points: sample.moisture_24h, target: sample.target_pct }
@@ -200,7 +203,13 @@ function AdviceDetail({ advice, isSample, detail: live }: Props): JSX.Element {
     <>
       <ScrollView style={{ flex: 1 }} contentContainerClassName="gap-4 px-4 pb-6 pt-2">
         <ScreenHeader
-          title={isWeather ? t("advice.title.weather") : t(`advice.title.${kind}`)}
+          title={
+            isWeather
+              ? t("advice.title.weather")
+              : isOutbreak
+                ? t("advice.title.outbreak")
+                : t(`advice.title.${kind}`)
+          }
           subtitle={subtitle}
           onBack={() => router.back()}
         />
@@ -282,7 +291,7 @@ function AdviceDetail({ advice, isSample, detail: live }: Props): JSX.Element {
           </Card>
         )}
 
-        {kind === "irrigation" && !isWeather && (
+        {kind === "irrigation" && !isAlert && (
           <Card>
             <Card.Body className="flex-row items-center gap-4">
               <View className="flex-1">

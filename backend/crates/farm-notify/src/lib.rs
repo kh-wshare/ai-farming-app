@@ -47,6 +47,8 @@ pub enum Kind {
     Valve,
     /// Severe weather coming to the farmer's field (UC-4); it is in their feed too.
     Weather,
+    /// A pest reported on the farmer's crop nearby (#30); it is in their feed too.
+    Outbreak,
 }
 
 impl Kind {
@@ -55,6 +57,7 @@ impl Kind {
             Self::Advice => "advice",
             Self::Valve => "valve",
             Self::Weather => "weather",
+            Self::Outbreak => "outbreak",
         }
     }
 }

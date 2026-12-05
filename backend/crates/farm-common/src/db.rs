@@ -21,6 +21,7 @@ use uuid::Uuid;
 use crate::{
     Config,
     model::{FieldState, ForecastHour, Hold},
+    outbreak::Outbreak,
 };
 
 /// Shared handle to the session plus every prepared statement the services use.
@@ -34,6 +35,8 @@ struct Statements {
     get_field_state: PreparedStatement,
     update_field_decision: PreparedStatement,
     add_weather_alerts: PreparedStatement,
+    add_outbreak_alerts: PreparedStatement,
+    list_outbreaks: PreparedStatement,
     insert_reading: PreparedStatement,
     update_device_seen: PreparedStatement,
     get_device_field: PreparedStatement,
@@ -303,19 +306,50 @@ pub struct DecisionRecord<'a> {
 
 /// `decision_log.kind` of a severe weather alert.
 pub const WEATHER_ALERT: &str = "weather_alert";
+/// `decision_log.kind` of a warning about a pest reported nearby (#30).
+pub const OUTBREAK_ALERT: &str = "outbreak_alert";
 
-/// A severe weather alert for one field ([`Store::record_alert`]).
+/// What an alert is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlertType {
+    /// Severe weather (UC-4): remembered in `field_state.weather_alerts`.
+    Weather,
+    /// A pest reported nearby (#30): remembered in `field_state.outbreak_alerts`.
+    Outbreak,
+}
+
+impl AlertType {
+    /// `decision_log.kind`.
+    pub fn kind(self) -> &'static str {
+        match self {
+            Self::Weather => WEATHER_ALERT,
+            Self::Outbreak => OUTBREAK_ALERT,
+        }
+    }
+
+    /// The feed item's `action`.
+    pub fn action(self) -> &'static str {
+        match self {
+            Self::Weather => "weather",
+            Self::Outbreak => "outbreak",
+        }
+    }
+}
+
+/// An alert for one field ([`Store::record_alert`]).
 pub struct AlertRecord<'a> {
+    pub of: AlertType,
     pub field_id: Uuid,
     pub farmer_id: Option<Uuid>,
     pub inputs_json: String,
     pub output_json: String,
-    /// How sure the forecast is; shown with the alert.
+    /// How sure the forecast or report is; shown with the alert.
     pub confidence: f32,
     pub model_version: &'a str,
     pub title: String,
     pub reason: String,
-    /// The kinds told about and when each event ends, added to `field_state.weather_alerts`.
+    /// Added to the field's map for [`AlertRecord::of`]: weather kind → when the event ends, or
+    /// pest → when the farmer was warned.
     pub told: HashMap<String, DateTime<Utc>>,
 }
 
@@ -357,6 +391,7 @@ struct FieldStateRow {
     hold_until: Option<DateTime<Utc>>,
     hold_repeat: Option<bool>,
     weather_alerts: Option<HashMap<String, DateTime<Utc>>>,
+    outbreak_alerts: Option<HashMap<String, DateTime<Utc>>>,
 }
 
 impl Store {
@@ -379,10 +414,16 @@ impl Store {
             get_field_state: prepare(&session, t, Consistency::LocalQuorum, true,
                 "SELECT field_id, farm_id, farmer_id, crop, stage, grid_cell, soil_moisture, last_reading_at, \
                  last_decision, last_decision_id, automation_enabled, auto_threshold, max_litres_day, \
-                 thresholds, hold_kind, hold_until, hold_repeat, weather_alerts FROM field_state \
+                 thresholds, hold_kind, hold_until, hold_repeat, weather_alerts, outbreak_alerts \
+                 FROM field_state \
                  WHERE field_id = ?").await?,
             add_weather_alerts: prepare(&session, t, Consistency::LocalQuorum, true,
                 "UPDATE field_state SET weather_alerts = weather_alerts + ? WHERE field_id = ?").await?,
+            add_outbreak_alerts: prepare(&session, t, Consistency::LocalQuorum, true,
+                "UPDATE field_state SET outbreak_alerts = outbreak_alerts + ? WHERE field_id = ?").await?,
+            list_outbreaks: prepare(&session, t, Consistency::LocalOne, true,
+                "SELECT reported_at, field_id, pest, crop, grid_cell, confidence \
+                 FROM outbreaks_by_region WHERE region_id = ? AND week = ? LIMIT 200").await?,
             update_field_decision: prepare(&session, t, Consistency::LocalQuorum, true,
                 "UPDATE field_state SET last_decision = ?, last_decision_id = ?, last_decided_at = ?, \
                  soil_moisture = ? WHERE field_id = ?").await?,
@@ -552,6 +593,7 @@ impl Store {
             max_litres_day: r.max_litres_day.unwrap_or(0.0),
             thresholds: r.thresholds.unwrap_or_default(),
             weather_alerts: r.weather_alerts.unwrap_or_default(),
+            outbreak_alerts: r.outbreak_alerts.unwrap_or_default(),
         }))
     }
 
@@ -673,10 +715,11 @@ impl Store {
         Ok(decision_id)
     }
 
-    /// Records a severe weather alert (UC-4): in the decision log (kind `weather_alert`) and the
-    /// farmer's feed (action `weather`), counted in `alerts_sent`, and remembered in
-    /// `field_state.weather_alerts` so the event is told once. Unlike [`Store::record_decision`]
-    /// it leaves `last_decision` alone: the field's advice has not changed.
+    /// Records an alert: severe weather (UC-4) or a pest reported nearby (#30). It goes in the
+    /// decision log ([`AlertType::kind`]) and the farmer's feed ([`AlertType::action`]), is
+    /// counted in `alerts_sent`, and is remembered in `field_state` so it is told once. Unlike
+    /// [`Store::record_decision`] it leaves `last_decision` alone: the field's advice has not
+    /// changed.
     pub async fn record_alert(&self, a: &AlertRecord<'_>, now: DateTime<Utc>) -> Result<Uuid> {
         let decision_id = new_timeuuid();
         let tid = CqlTimeuuid::from(decision_id);
@@ -687,7 +730,7 @@ impl Store {
                 a.field_id,
                 month.as_str(),
                 tid,
-                WEATHER_ALERT,
+                a.of.kind(),
                 a.inputs_json.as_str(),
                 a.output_json.as_str(),
                 a.confidence,
@@ -695,7 +738,11 @@ impl Store {
                 crate::model::guard::NOT_AN_ACTION,
             ),
         );
-        let told = self.exec(&self.q.add_weather_alerts, (&a.told, a.field_id));
+        let remember = match a.of {
+            AlertType::Weather => &self.q.add_weather_alerts,
+            AlertType::Outbreak => &self.q.add_outbreak_alerts,
+        };
+        let told = self.exec(remember, (&a.told, a.field_id));
         let counter = self.exec(&self.q.incr_alerts, (a.field_id, now.date_naive()));
         let (l, t, c) = tokio::join!(log, told, counter);
         l?;
@@ -712,13 +759,45 @@ impl Store {
                     clip(&a.title, FEED_TITLE_MAX).as_ref(),
                     clip(&a.reason, FEED_REASON_MAX).as_ref(),
                     a.confidence,
-                    "weather",
+                    a.of.action(),
                     None::<f32>,
                 ),
             )
             .await?;
         }
         Ok(decision_id)
+    }
+
+    /// A region's outbreaks in one ISO week, newest first (Q10).
+    pub async fn outbreaks(&self, region_id: &str, week: &str) -> Result<Vec<Outbreak>> {
+        type Row = (
+            CqlTimeuuid,
+            Option<Uuid>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<f32>,
+        );
+        let rows = self
+            .exec(&self.q.list_outbreaks, (region_id, week))
+            .await?
+            .into_rows_result()?;
+        let mut out = Vec::new();
+        for r in rows.rows::<Row>()? {
+            let (id, field_id, pest, crop, grid_cell, confidence) = r?;
+            let Some(reported_at) = timeuuid_time(id.into()) else {
+                continue;
+            };
+            out.push(Outbreak {
+                reported_at,
+                field_id,
+                pest: pest.unwrap_or_default(),
+                crop: crop.unwrap_or_default(),
+                grid_cell: grid_cell.unwrap_or_default(),
+                confidence: confidence.unwrap_or(1.0),
+            });
+        }
+        Ok(out)
     }
 
     /// Puts a decision in its farm's review queue. Idempotent on the decision.

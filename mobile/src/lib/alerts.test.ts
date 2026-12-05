@@ -15,4 +15,5 @@ test("valve alerts are device alerts; advice is left to the feed", () => {
 
 test("severe weather alerts go under Weather", () => {
   assert.equal(alertCategory({ kind: "weather", severity: "severe" }), "weather");
+  assert.equal(alertCategory({ kind: "outbreak", severity: "normal" }), "fields");
 });

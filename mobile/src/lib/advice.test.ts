@@ -59,6 +59,16 @@ test("severe weather has its own look and asks for no watering", () => {
   assert.equal(asksToWater({ action: "weather" }), false);
 });
 
+test("a pest nearby has its own look, keeps the server's title and asks for no watering", () => {
+  const look = adviceLook({ action: "outbreak" });
+  assert.deepEqual(look, { icon: "bug", tone: "warning", label: "advice.action.outbreak" });
+  assert.equal(
+    adviceTitle({ action: "outbreak", title: "Stem borer reported nearby" }, String),
+    "Stem borer reported nearby"
+  );
+  assert.equal(asksToWater({ action: "outbreak" }), false);
+});
+
 function detail(over: Partial<DecisionDetail> = {}): DecisionDetail {
   return {
     decision_id: "2351eb2a-ef83-11f1-a5de-ca053ee957ea",
