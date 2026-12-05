@@ -18,7 +18,8 @@ use axum::{
 use chrono::{DateTime, Datelike, Duration, Utc};
 use farm_common::{
     db::{
-        Feedback, HoldChange, LoggedDecision, ReviewItem, WEATHER_ALERT, month_key, timeuuid_time,
+        Feedback, HoldChange, LoggedDecision, OUTBREAK_ALERT, ReviewItem, WEATHER_ALERT, month_key,
+        timeuuid_time,
     },
     model::{FieldState, Hold, Proposal, guard, manual_device_id},
 };
@@ -235,12 +236,18 @@ impl DecisionView {
             .as_deref()
             .and_then(|i| serde_json::from_str(i).ok())
             .unwrap_or_default();
-        let alert = (log.kind == WEATHER_ALERT)
-            .then_some(log.output.as_deref())
-            .flatten()
-            .and_then(|o| serde_json::from_str::<AlertOutput>(o).ok());
+        let alert_action = match log.kind.as_str() {
+            WEATHER_ALERT => Some("weather"),
+            OUTBREAK_ALERT => Some("outbreak"),
+            _ => None,
+        };
+        let alert = alert_action.zip(
+            log.output
+                .as_deref()
+                .and_then(|o| serde_json::from_str::<AlertOutput>(o).ok()),
+        );
         let (action, litres, reason) = match (alert, proposal) {
-            (Some(a), _) => ("weather", None, a.reason),
+            (Some((action, a)), _) => (action, None, a.reason),
             (None, proposal) => match proposal {
                 Some(Proposal::Irrigate { litres, reason, .. })
                     if log.guard_result == guard::AUTOMATE =>
@@ -560,6 +567,19 @@ mod tests {
             (v.action, v.litres, v.reason.as_str()),
             ("weather", None, "Wind up to 60 km/h.")
         );
+        // So does a pest reported nearby (card #30).
+        let outbreak = LoggedDecision {
+            kind: OUTBREAK_ALERT.into(),
+            ..log(
+                r#"{"kind":"outbreak_alert","pests":[],"title":"Stem borer reported nearby","reason":"Check your plants today."}"#,
+                guard::NOT_AN_ACTION,
+            )
+        };
+        let v = DecisionView::new(&outbreak);
+        assert_eq!(
+            (v.action, v.reason.as_str()),
+            ("outbreak", "Check your plants today.")
+        );
     }
 
     #[test]
@@ -596,6 +616,7 @@ mod tests {
             max_litres_day: 0.0,
             thresholds: Default::default(),
             weather_alerts: Default::default(),
+            outbreak_alerts: Default::default(),
         }
     }
 

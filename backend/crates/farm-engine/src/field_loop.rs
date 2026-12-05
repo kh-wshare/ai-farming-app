@@ -13,9 +13,10 @@ use anyhow::Result;
 use chrono::{DateTime, Timelike, Utc};
 use farm_common::{
     Store,
-    db::{AlertRecord, DecisionRecord, REVIEW_BELOW},
+    db::{AlertRecord, AlertType, DecisionRecord, REVIEW_BELOW},
+    grid::region_of,
     model::{FieldState, ForecastHour, Proposal, WakeReason},
-    weather,
+    outbreak, weather,
 };
 use farm_models::{Decide, DecisionInput};
 use farm_notify::{Kind, Notification, Notifier, Severity};
@@ -69,6 +70,9 @@ pub async fn run(field_id: Uuid, mut wake: mpsc::Receiver<Wake>, ctx: Arc<Ctx>) 
             batch.push(w);
         }
         let reason = coalesced_reason(&batch);
+        if batch.iter().any(|w| w.reason == WakeReason::Outbreak) {
+            memory.outbreaks_due();
+        }
         let data_since = batch
             .iter()
             .filter(|w| w.reason == WakeReason::Data)
@@ -210,6 +214,11 @@ async fn iterate(field_id: Uuid, reason: WakeReason, memory: &mut Memory, ctx: &
 
     // Severe weather (UC-4): told once per event, whatever the advice below does.
     warn_of_weather(&state, &forecast, reason, forecast_at, now, ctx).await?;
+    // Pests reported nearby on the same crop (card #30): read after an outbreak wake, or hourly.
+    if reason == WakeReason::Outbreak || memory.needs_outbreaks(now) {
+        warn_of_outbreaks(&state, reason, now, ctx).await?;
+        memory.outbreaks_read(now);
+    }
 
     // The newest reading becomes the field's observed state (Q6).
     let observed = memory
@@ -376,6 +385,7 @@ async fn warn_of_weather(
     }
     let advice = farm_models::weather::advise(&new, &state.crop, now);
     let record = AlertRecord {
+        of: AlertType::Weather,
         field_id: state.field_id,
         farmer_id: state.farmer_id,
         inputs_json: serde_json::json!({
@@ -425,6 +435,97 @@ async fn warn_of_weather(
     }
     let kinds: Vec<&str> = new.iter().map(|a| a.kind.as_str()).collect();
     tracing::info!(field_id = %state.field_id, %decision_id, ?kinds, "severe weather alert");
+    Ok(())
+}
+
+async fn warn_of_outbreaks(
+    state: &FieldState,
+    reason: WakeReason,
+    now: DateTime<Utc>,
+    ctx: &Ctx,
+) -> Result<()> {
+    let Some(region) = region_of(&state.grid_cell) else {
+        return Ok(());
+    };
+    if state.crop.trim().is_empty() {
+        return Ok(());
+    }
+    let weeks = outbreak::recent_weeks(now.date_naive(), 2);
+    let reads = weeks.iter().map(|w| ctx.store.outbreaks(&region, w));
+    let reports: Vec<_> = futures::future::try_join_all(reads)
+        .await?
+        .into_iter()
+        .flatten()
+        .collect();
+    let new = outbreak::warnings(
+        &reports,
+        state.field_id,
+        &state.crop,
+        &state.grid_cell,
+        &state.outbreak_alerts,
+        now,
+    );
+    if new.is_empty() {
+        return Ok(());
+    }
+    let advice = farm_models::outbreak::advise(&new, &state.crop);
+    let pests: Vec<serde_json::Value> = new
+        .iter()
+        .map(|w| {
+            serde_json::json!({
+                "pest": w.pest,
+                "newest": w.newest,
+                "on_this_field": w.on_this_field,
+                "nearest_km": w.nearest_km,
+            })
+        })
+        .collect();
+    let record = AlertRecord {
+        of: AlertType::Outbreak,
+        field_id: state.field_id,
+        farmer_id: state.farmer_id,
+        inputs_json: serde_json::json!({
+            "wake": format!("{reason:?}"),
+            "grid_cell": state.grid_cell,
+            "region_id": region,
+            "weeks": weeks,
+            "crop": state.crop,
+        })
+        .to_string(),
+        output_json: serde_json::json!({
+            "kind": farm_common::db::OUTBREAK_ALERT,
+            "pests": pests,
+            "title": advice.title,
+            "reason": advice.body,
+        })
+        .to_string(),
+        confidence: advice.confidence,
+        model_version: farm_models::outbreak::VERSION,
+        title: advice.title.clone(),
+        reason: advice.body.clone(),
+        told: new.iter().map(|w| (w.key.clone(), now)).collect(),
+    };
+    let decision_id = ctx.store.record_alert(&record, now).await?;
+    if let Some(farmer_id) = state.farmer_id {
+        ctx.notifier
+            .send(Notification {
+                farmer_id,
+                kind: Kind::Outbreak,
+                field_id: Some(state.field_id),
+                title: advice.title,
+                body: advice.body,
+                severity: Severity::Normal,
+            })
+            .await?;
+    }
+    let here = if new.iter().any(|w| w.on_this_field) {
+        "field"
+    } else {
+        "nearby"
+    };
+    metrics::counter!("outbreak_alerts_total", "where" => here).increment(1);
+    let keys: Vec<&str> = new.iter().map(|w| w.key.as_str()).collect();
+    tracing::info!(field_id = %state.field_id, %decision_id, ?keys, "outbreak alert");
     Ok(())
 }
 
@@ -498,6 +599,7 @@ mod tests {
             max_litres_day: 0.0,
             thresholds: Default::default(),
             weather_alerts: Default::default(),
+            outbreak_alerts: Default::default(),
         }
     }
 
@@ -777,6 +879,84 @@ mod tests {
             .filter(|n| n.kind == Kind::Weather)
             .count();
         assert_eq!(again, 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ScyllaDB with the schema applied: run `make it`"]
+    async fn nearby_outbreaks_on_the_same_crop_are_told_once() {
+        use farm_common::grid::{cell_center, cell_for, region_of};
+
+        let f = Seeded::new(&test_config(false), false, None, &[(20, 30.0)]).await;
+        let region = region_of(&f.cell).expect("region");
+        // A cell next to the field's, inside its region.
+        let (lat, lon) = cell_center(&f.cell).expect("centre");
+        let next = [0.1, -0.1]
+            .iter()
+            .map(|d| cell_for(lat, lon + d))
+            .find(|c| region_of(c).as_deref() == Some(region.as_str()))
+            .expect("a neighbour in the region");
+        let pest = format!("Test hopper {}", &Uuid::new_v4().to_string()[..8]);
+        let week = outbreak::iso_week(Utc::now().date_naive());
+        for (pest, crop) in [(pest.as_str(), "rice"), ("Fall armyworm", "maize")] {
+            f.store
+                .session()
+                .query_unpaged(
+                    "INSERT INTO outbreaks_by_region (region_id, week, reported_at, field_id, pest, \
+                     crop, confidence, grid_cell) VALUES (?, ?, now(), ?, ?, ?, 1.0, ?)",
+                    (region.as_str(), week.as_str(), Uuid::new_v4(), pest, crop, next.as_str()),
+                )
+                .await
+                .expect("outbreak");
+        }
+        let sent = Arc::new(Captured::default());
+        let ctx = Ctx {
+            notifier: sent.clone(),
+            ..f.ctx(None)
+        };
+        let outbreaks = || {
+            sent.0
+                .lock()
+                .expect("lock")
+                .iter()
+                .filter(|n| n.kind == Kind::Outbreak)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let mut memory = Memory::default();
+        iterate(f.field_id, WakeReason::Outbreak, &mut memory, &ctx)
+            .await
+            .expect("iterate");
+
+        let told = outbreaks();
+        assert_eq!(told.len(), 1, "{told:?}");
+        let n = &told[0];
+        assert_eq!((n.severity, n.farmer_id), (Severity::Normal, f.farmer_id));
+        assert!(n.title.contains(&pest), "{}", n.title);
+        assert!(n.title.ends_with("reported nearby"), "{}", n.title);
+        assert!(
+            !n.title.contains("armyworm"),
+            "maize pests are not told to rice"
+        );
+
+        let feed = f.store.feed(f.farmer_id, 5).await.expect("feed");
+        assert!(
+            feed.iter()
+                .any(|i| i.action.as_deref() == Some("outbreak") && i.title == n.title),
+            "outbreak item in the feed"
+        );
+        let state = f
+            .store
+            .field_state(f.field_id)
+            .await
+            .expect("read")
+            .expect("state");
+        assert!(state.outbreak_alerts.contains_key(&pest.to_lowercase()));
+
+        // Woken again: the same pest is not told twice.
+        iterate(f.field_id, WakeReason::Outbreak, &mut memory, &ctx)
+            .await
+            .expect("iterate again");
+        assert_eq!(outbreaks().len(), 1);
     }
 
     fn test_config(mqtt: bool) -> farm_common::Config {

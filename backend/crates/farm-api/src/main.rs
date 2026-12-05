@@ -577,6 +577,7 @@ mod tests {
             max_litres_day: 4000.0,
             thresholds: (0..20).map(|i| (format!("threshold_{i}"), 25.0)).collect(),
             weather_alerts: Default::default(),
+            outbreak_alerts: Default::default(),
         };
         let state = serde_json::to_string(&state).expect("json");
         assert!(state.len() < 50_000, "field state is {} bytes", state.len());
@@ -1748,6 +1749,11 @@ mod tests {
                 i["location"]["lon"].as_f64().expect("lon"),
             )
         };
+        // Reports carry the field's crop: nearby loops warn farmers growing it (card #30).
+        assert_eq!(
+            (own["crop"].as_str(), near["crop"].as_str()),
+            (Some("rice"), Some("rice"))
+        );
         // My report: at the field, with its names and note.
         assert_eq!(
             (own["field_id"].as_str(), own["note"].as_str()),

@@ -117,6 +117,7 @@ mod tests {
             max_litres_day: 4000.0,
             thresholds: HashMap::new(),
             weather_alerts: Default::default(),
+            outbreak_alerts: Default::default(),
         }
     }
 

@@ -27,17 +27,18 @@ if [[ -n "${OTP_TEST_PHONE:-}" ]]; then
 fi
 
 # Two outbreaks this week in the demo region (11:104) for the agronomist's map: one on North
-# paddy, one on a farm the demo agronomist does not advise. Once per ISO week.
+# paddy, one on a farm the demo agronomist does not advise. Both on rice, so the region's rice
+# farmers are warned (card #30). Once per ISO week.
 week=$(date -u +%G-W%V)
 have=$($CQLSH -e "SELECT count(*) FROM farm.outbreaks_by_region WHERE region_id = '11:104' AND week = '$week';" | awk '/^ *[0-9]+ *$/ {print $1; exit}')
 if [[ "${have:-0}" == "0" ]]; then
   echo "→ demo outbreaks for $week"
   $CQLSH <<CQL
-INSERT INTO farm.outbreaks_by_region (region_id, week, reported_at, field_id, pest, confidence, grid_cell, source, reported_by, note)
-VALUES ('11:104', '$week', now(), 33333333-3333-3333-3333-333333333301, 'Brown planthopper', 1.0, '115:1049', 'agronomist',
+INSERT INTO farm.outbreaks_by_region (region_id, week, reported_at, field_id, pest, crop, confidence, grid_cell, source, reported_by, note)
+VALUES ('11:104', '$week', now(), 33333333-3333-3333-3333-333333333301, 'Brown planthopper', 'rice', 1.0, '115:1049', 'agronomist',
   44444444-4444-4444-4444-444444444444, 'On about a third of the hills near the inlet.');
-INSERT INTO farm.outbreaks_by_region (region_id, week, reported_at, field_id, pest, confidence, grid_cell, source, reported_by)
-VALUES ('11:104', '$week', now(), 55555555-5555-5555-5555-555555555501, 'Rice blast', 1.0, '116:1049', 'agronomist',
+INSERT INTO farm.outbreaks_by_region (region_id, week, reported_at, field_id, pest, crop, confidence, grid_cell, source, reported_by)
+VALUES ('11:104', '$week', now(), 55555555-5555-5555-5555-555555555501, 'Rice blast', 'rice', 1.0, '116:1049', 'agronomist',
   66666666-6666-6666-6666-666666666666);
 CQL
 fi

@@ -30,6 +30,23 @@ pub fn region_of(cell: &str) -> Option<String> {
     Some(format!("{}:{}", lat.floor() as i32, lon.floor() as i32))
 }
 
+/// The 100 weather cells of a region (`"11:104"` → `"110:1040"` … `"119:1049"`). Empty for an
+/// id that is not a region.
+pub fn region_cells(region: &str) -> Vec<String> {
+    let Some((lat, lon)) = region.split_once(':') else {
+        return Vec::new();
+    };
+    let (Ok(lat), Ok(lon)) = (lat.parse::<i32>(), lon.parse::<i32>()) else {
+        return Vec::new();
+    };
+    if !(-90..90).contains(&lat) || !(-180..180).contains(&lon) {
+        return Vec::new();
+    }
+    (0..10)
+        .flat_map(|i| (0..10).map(move |j| format!("{}:{}", lat * 10 + i, lon * 10 + j)))
+        .collect()
+}
+
 /// The `weather_cells` shard a cell is listed in (FNV-1a: stable across processes).
 pub fn cell_shard(cell: &str) -> i32 {
     let mut hash: u32 = 0x811c_9dc5;
@@ -78,6 +95,27 @@ mod tests {
         assert_eq!(region_of(&cell_for(-0.95, 0.05)).as_deref(), Some("-1:0"));
         assert_eq!(region_of("cell-demo"), None);
         assert_eq!(region_of(""), None);
+    }
+
+    #[test]
+    fn a_region_has_its_hundred_cells() {
+        let cells = region_cells("11:104");
+        assert_eq!(cells.len(), 100);
+        assert!(cells.contains(&"115:1049".to_owned()));
+        assert!(
+            cells
+                .iter()
+                .all(|c| region_of(c).as_deref() == Some("11:104"))
+        );
+        let south_west = region_cells("-1:-1");
+        assert!(
+            south_west
+                .iter()
+                .all(|c| region_of(c).as_deref() == Some("-1:-1")),
+            "{south_west:?}"
+        );
+        assert!(region_cells("region-a").is_empty());
+        assert!(region_cells("95:0").is_empty());
     }
 
     #[test]

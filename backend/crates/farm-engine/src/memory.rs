@@ -17,6 +17,8 @@ pub const WINDOW: Duration = Duration::hours(24);
 pub const BUCKET: Duration = Duration::minutes(15);
 /// How often the field's devices and details (area, soil, planting date) are read again.
 pub const LAYOUT_REFRESH: Duration = Duration::hours(1);
+/// How often the region's outbreaks are read without an outbreak wake.
+pub const OUTBREAKS_REFRESH: Duration = Duration::hours(1);
 /// Area used when a field has no details row (simulated and seeded fields).
 pub const DEFAULT_AREA_HA: f32 = 1.0;
 
@@ -34,9 +36,27 @@ pub struct Memory {
     seen: HashMap<Uuid, DateTime<Utc>>,
     /// Bucket start (unix seconds) → newest reading in that bucket.
     moisture: BTreeMap<i64, (DateTime<Utc>, f32)>,
+    /// When the region's outbreaks were last read.
+    outbreaks_at: Option<DateTime<Utc>>,
 }
 
 impl Memory {
+    /// Whether the region's outbreaks should be read: hourly, as a fallback to the wake farm-api
+    /// sends when one is reported.
+    pub fn needs_outbreaks(&self, now: DateTime<Utc>) -> bool {
+        self.outbreaks_at
+            .is_none_or(|t| now - t >= OUTBREAKS_REFRESH)
+    }
+
+    pub fn outbreaks_read(&mut self, now: DateTime<Utc>) {
+        self.outbreaks_at = Some(now);
+    }
+
+    /// An outbreak was reported in the region: read them on the next iteration.
+    pub fn outbreaks_due(&mut self) {
+        self.outbreaks_at = None;
+    }
+
     /// Whether devices and area should be read again.
     pub fn needs_layout(&self, now: DateTime<Utc>) -> bool {
         self.layout_at.is_none_or(|t| now - t >= LAYOUT_REFRESH)

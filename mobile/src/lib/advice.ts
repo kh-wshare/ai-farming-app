@@ -18,6 +18,7 @@ const BY_ACTION: Record<FeedAction, Look> = {
   wait: { icon: "checkmark-circle", tone: "success", label: "advice.action.wait" },
   agronomist: { icon: "person-circle", tone: "default", label: "advice.action.agronomist" },
   weather: { icon: "thunderstorm", tone: "warning", label: "advice.action.weather" },
+  outbreak: { icon: "bug", tone: "warning", label: "advice.action.outbreak" },
 };
 
 const BY_KIND: Record<NonNullable<FeedItem["kind"]>, Look> = {

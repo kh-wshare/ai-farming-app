@@ -31,6 +31,9 @@ pub struct FieldState {
     /// Severe weather the farmer was told about: kind → when that event ends (UC-4).
     #[serde(default)]
     pub weather_alerts: HashMap<String, DateTime<Utc>>,
+    /// Pests the farmer was warned about: pest in lower case → when (#30).
+    #[serde(default)]
+    pub outbreak_alerts: HashMap<String, DateTime<Utc>>,
 }
 
 impl FieldState {
@@ -82,6 +85,8 @@ pub enum WakeReason {
     Weather,
     Timer,
     Feedback,
+    /// An outbreak was reported in the field's region (#30).
+    Outbreak,
 }
 
 /// Hourly forecast for one grid cell.
