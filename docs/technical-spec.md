@@ -211,9 +211,11 @@ When the guard allows automation, the loop records the decision and then sends a
 
 Pest and disease outbreaks are shared by **region**: the whole-degree square a field's weather cell is in (`farm_common::grid::region_of`, e.g. `11:104` for cell `115:1049`; about 110 km across). The region is computed from the cell, so nothing new is stored per field; `field_state.region_id` is not used.
 
-- **Writing.** An agronomist records an outbreak they confirmed on a field they advise (`POST /v1/fields/{field_id}/outbreaks`): `outbreaks_by_region` keyed by region and ISO week (`2026-W49`), with the field's cell, `source = agronomist`, confidence 1 and who reported it (V013). Leaf-photo detection (UC-2) will write the same rows with `source = photo` and the model's confidence.
+- **Writing.** An agronomist records an outbreak they confirmed on a field they advise (`POST /v1/fields/{field_id}/outbreaks`): `outbreaks_by_region` keyed by region and ISO week (`2026-W49`), with the field's cell and crop, `source = agronomist`, confidence 1 and who reported it (V013, V015). Leaf-photo detection (UC-2) will write the same rows with `source = photo` and the model's confidence.
 - **The map.** `GET /v1/outbreaks?weeks=4` reads, for each region the agronomist's fields are in, the last 1–12 weeks (one partition per region and week, Q10). Reports on farms the agronomist advises come with the field, farm and note, at the field's middle. Others are placed at the middle of their 0.1° cell (about 11 km) with no field, farm or note, so the map does not show where another farmer's field is.
-- **Not yet.** The decision loop does not read outbreaks yet (raising nearby fields' risk is part of the pest loop, UC-2), and a field near a region's edge does not see the region next to it.
+- **Sharing between loops (card #30).** After a report, farm-api wakes the loop of every field in the region (its 100 cells, Q13) with `reason = outbreak`; each loop also reads its region hourly, in case a wake is lost. A loop reads this week and last (Q10, `farm_common::outbreak::warnings`) and warns its farmer of a pest reported in the last 14 days **on the same crop** ("Brown planthopper reported nearby", or "found on your field"), with the distance to the nearest report and a line to ask their agronomist before spraying. It is a feed item with action `outbreak` and a normal-severity notification, recorded like a weather alert (`decision_log.kind = outbreak_alert`, model `outbreak-alerts@1.0.0`); it is not the field's advice and leaves `last_decision` alone.
+- **Once per pest.** `field_state.outbreak_alerts` (V015) holds, per pest (lower case), when the farmer was warned. The same pest is warned about again only for a report more than 14 days after that warning.
+- **Not yet.** Outbreaks do not change the irrigation advice (a pest risk score is part of the pest loop, UC-2), reports from before V015 have no crop and warn nobody, and a field near a region's edge does not see the region next to it.
 
 ### 3.9 Severe weather (UC-4)
 
@@ -270,6 +272,7 @@ CREATE TABLE farm.field_state (
   hold_until         timestamp,
   hold_repeat        boolean,       -- snooze: give the advice again when the hold ends
   weather_alerts     map<text, timestamp>  -- severe weather told: kind -> event end (§3.9, V014)
+  outbreak_alerts    map<text, timestamp>  -- pests warned about: pest -> when (§3.8, V015)
 );
 
 -- Raw sensor time series. Day bucket bounds partition size (§8.5).
@@ -371,6 +374,7 @@ CREATE TABLE farm.outbreaks_by_region (
   reported_at timeuuid,
   field_id    uuid,
   pest        text,
+  crop        text,                            -- the field's crop: who is warned (V015)
   confidence  float,
   grid_cell   text,                            -- the field's 0.1° cell (V013)
   source      text,                            -- 'agronomist' | 'photo'
@@ -423,12 +427,12 @@ CREATE TABLE farm.decision_overrides (field_id uuid, decision_id timeuuid, agron
 | Q7 | Loop | `INSERT INTO decision_log (...)` | field_id, month | LOCAL_QUORUM | < 3 ms |
 | Q8 | Loop | `UPDATE field_counters SET evaluations = evaluations + 1 ... WHERE field_id=? AND day=?` | field_id, day | LOCAL_QUORUM | < 3 ms |
 | Q9 | Loop | `INSERT INTO feed_by_farmer (...)` | farmer_id | LOCAL_QUORUM | < 3 ms |
-| Q10 | API (map), loop (pest) | `SELECT ... FROM outbreaks_by_region WHERE region_id=? AND week=? LIMIT 200`, per region and week (§3.8); written by `INSERT INTO outbreaks_by_region (...)` at LOCAL_QUORUM | region_id, week | LOCAL_ONE | < 5 ms |
+| Q10 | API (map), loop (outbreak warnings) | `SELECT ... FROM outbreaks_by_region WHERE region_id=? AND week=? LIMIT 200`, per region and week: the map's 1–12 weeks, a loop's 2 weeks hourly or on an outbreak wake (§3.8); written by `INSERT INTO outbreaks_by_region (...)` at LOCAL_QUORUM | region_id, week | LOCAL_ONE | < 5 ms |
 | Q11 | API | `SELECT * FROM feed_by_farmer WHERE farmer_id=? LIMIT 20` (paged) | farmer_id | LOCAL_ONE | < 5 ms |
 | Q12 | API | `UPDATE decision_log USING TTL ? SET feedback=?, ... WHERE field_id=? AND month=? AND decision_id=?`, `UPDATE feed_by_farmer USING TTL ? SET status=? WHERE farmer_id=? AND created_at=?`, and the field's hold in `field_state`. The TTL is what the row has left, so the answer does not outlive it | field_id, month / farmer_id / field_id | LOCAL_QUORUM | < 3 ms |
 | Q17 | API | `SELECT field_id, decision_id, title, reason, status FROM feed_by_farmer WHERE farmer_id=? AND created_at=?`, then `SELECT ... FROM decision_log WHERE field_id=? AND month=? AND decision_id=?` and Q4 for the field's soil sensors and manual readings (decision detail) | farmer_id / field_id, month / device_id, day | LOCAL_ONE | < 5 ms |
 | Q18 | API | `SELECT ... FROM decision_log WHERE field_id=? AND month=? LIMIT ?` for this month, then the last (a field's history) | field_id, month | LOCAL_ONE | < 5 ms |
-| Q13 | Weather fan-out | `SELECT field_id FROM fields_by_cell WHERE grid_cell=?`, when the forecast changes or brings severe weather (§3.9) | grid_cell | LOCAL_ONE | < 5 ms |
+| Q13 | Weather and outbreak fan-out | `SELECT field_id FROM fields_by_cell WHERE grid_cell=?`, when the forecast changes or brings severe weather (§3.9), and for each of a region's 100 cells when an outbreak is reported (§3.8) | grid_cell | LOCAL_ONE | < 5 ms |
 | Q14 | Weather puller | `SELECT grid_cell FROM weather_cells WHERE shard=?` (16 shards, hourly) | shard | LOCAL_ONE | < 5 ms |
 | Q15 | Loop (hourly) | `SELECT device_id, kind FROM devices_by_field WHERE field_id=?` and `SELECT area_ha FROM fields_by_farm WHERE farm_id=? AND field_id=?` | field_id / farm_id | LOCAL_ONE | < 5 ms |
 | Q16 | Loop | `SELECT water_litres FROM field_counters WHERE field_id=? AND day=?` (daily water cap) | field_id, day | LOCAL_QUORUM | < 5 ms |
