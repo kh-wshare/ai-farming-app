@@ -28,6 +28,9 @@ pub struct FieldState {
     pub auto_threshold: f32,
     pub max_litres_day: f32,
     pub thresholds: HashMap<String, f32>,
+    /// Severe weather the farmer was told about: kind → when that event ends (UC-4).
+    #[serde(default)]
+    pub weather_alerts: HashMap<String, DateTime<Utc>>,
 }
 
 impl FieldState {

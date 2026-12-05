@@ -13,8 +13,9 @@ use anyhow::Result;
 use chrono::{DateTime, Timelike, Utc};
 use farm_common::{
     Store,
-    db::{DecisionRecord, REVIEW_BELOW},
+    db::{AlertRecord, DecisionRecord, REVIEW_BELOW},
     model::{FieldState, ForecastHour, Proposal, WakeReason},
+    weather,
 };
 use farm_models::{Decide, DecisionInput};
 use farm_notify::{Kind, Notification, Notifier, Severity};
@@ -202,7 +203,13 @@ async fn iterate(field_id: Uuid, reason: WakeReason, memory: &mut Memory, ctx: &
         }
     }
     memory.trim(now);
-    let forecast = forecast.map_or_else(Vec::new, |(_, hours)| upcoming(hours, now));
+    let (forecast_at, forecast) = match forecast {
+        Some((at, hours)) => (Some(at), upcoming(hours, now)),
+        None => (None, Vec::new()),
+    };
+
+    // Severe weather (UC-4): told once per event, whatever the advice below does.
+    warn_of_weather(&state, &forecast, reason, forecast_at, now, ctx).await?;
 
     // The newest reading becomes the field's observed state (Q6).
     let observed = memory
@@ -351,6 +358,76 @@ async fn iterate(field_id: Uuid, reason: WakeReason, memory: &mut Memory, ctx: &
     Ok(())
 }
 
+/// Tells the farmer about severe weather in `forecast` they have not been told about: a feed
+/// item and a severe notification (push and SMS, never rate-limited), remembered in
+/// `field_state.weather_alerts` so each event is told once.
+async fn warn_of_weather(
+    state: &FieldState,
+    forecast: &[ForecastHour],
+    reason: WakeReason,
+    forecast_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    ctx: &Ctx,
+) -> Result<()> {
+    let alerts = weather::severe(forecast, now);
+    let new = weather::untold(&alerts, &state.weather_alerts);
+    if new.is_empty() {
+        return Ok(());
+    }
+    let advice = farm_models::weather::advise(&new, &state.crop, now);
+    let record = AlertRecord {
+        field_id: state.field_id,
+        farmer_id: state.farmer_id,
+        inputs_json: serde_json::json!({
+            "wake": format!("{reason:?}"),
+            "grid_cell": state.grid_cell,
+            "forecast_at": forecast_at,
+            "crop": state.crop,
+        })
+        .to_string(),
+        output_json: serde_json::json!({
+            "kind": farm_common::db::WEATHER_ALERT,
+            "alerts": new,
+            "title": advice.title,
+            "reason": advice.body,
+        })
+        .to_string(),
+        confidence: advice.confidence,
+        model_version: farm_models::weather::VERSION,
+        title: advice.title.clone(),
+        reason: advice.body.clone(),
+        told: new
+            .iter()
+            .map(|a| (a.kind.as_str().to_owned(), a.ends_at))
+            .collect(),
+    };
+    let decision_id = ctx.store.record_alert(&record, now).await?;
+    if let Some(farmer_id) = state.farmer_id {
+        ctx.notifier
+            .send(Notification {
+                farmer_id,
+                kind: Kind::Weather,
+                field_id: Some(state.field_id),
+                title: advice.title,
+                body: advice.body,
+                severity: Severity::Severe,
+            })
+            .await?;
+    }
+    for a in &new {
+        metrics::counter!("weather_alerts_total", "kind" => a.kind.as_str()).increment(1);
+    }
+    // UC-4's 60 s: from the forecast being stored to the farmer's alert handed over, on the
+    // wake the weather puller sends for it.
+    if let (WakeReason::Weather, Some(at)) = (reason, forecast_at) {
+        let secs = (Utc::now() - at).num_milliseconds().max(0) as f64 / 1000.0;
+        metrics::histogram!("weather_alert_seconds").record(secs);
+    }
+    let kinds: Vec<&str> = new.iter().map(|a| a.kind.as_str()).collect();
+    tracing::info!(field_id = %state.field_id, %decision_id, ?kinds, "severe weather alert");
+    Ok(())
+}
+
 /// "850,000 L": whole litres with thousands separators, for the advice title.
 fn litres_label(litres: f32) -> String {
     let digits = format!("{:.0}", litres.max(0.0));
@@ -420,6 +497,7 @@ mod tests {
             auto_threshold: 0.85,
             max_litres_day: 0.0,
             thresholds: Default::default(),
+            weather_alerts: Default::default(),
         }
     }
 
@@ -495,6 +573,7 @@ mod tests {
         farm_id: Uuid,
         farmer_id: Uuid,
         sensor: Uuid,
+        cell: String,
         now: DateTime<Utc>,
     }
 
@@ -569,6 +648,7 @@ mod tests {
                 farm_id,
                 farmer_id,
                 sensor,
+                cell,
                 now,
             };
             for &(mins, v) in readings {
@@ -603,6 +683,100 @@ mod tests {
                 valves,
             }
         }
+    }
+
+    /// Keeps what it is asked to send.
+    #[derive(Default)]
+    struct Captured(std::sync::Mutex<Vec<Notification>>);
+
+    impl Notifier for Captured {
+        fn send(&self, n: Notification) -> farm_notify::BoxFuture<'_, Result<()>> {
+            self.0.lock().expect("lock").push(n);
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "needs ScyllaDB with the schema applied: run `make it`"]
+    async fn severe_weather_is_told_once_and_leaves_the_advice_alone() {
+        let f = Seeded::new(&test_config(false), false, None, &[(50, 22.0), (20, 18.0)]).await;
+        // A thunderstorm in 5 hours with 60 mm of rain around it.
+        let start = Utc::now()
+            .with_minute(0)
+            .and_then(|t| t.with_second(0))
+            .and_then(|t| t.with_nanosecond(0))
+            .expect("hour");
+        let hours: Vec<ForecastHour> = (0..48)
+            .map(|i| ForecastHour {
+                hour: start + chrono::Duration::hours(i),
+                rain_mm: if (5..10).contains(&i) { 12.0 } else { 0.0 },
+                temp_c: 30.0,
+                humidity: 85.0,
+                wind_kmh: if i == 6 { 65.0 } else { 10.0 },
+                weather_code: Some(if i == 6 { 95 } else { 3 }),
+            })
+            .collect();
+        f.store
+            .write_forecast(&f.cell, Utc::now(), &hours)
+            .await
+            .expect("forecast");
+        let sent = Arc::new(Captured::default());
+        let ctx = Ctx {
+            notifier: sent.clone(),
+            ..f.ctx(None)
+        };
+        let mut memory = Memory::default();
+        iterate(f.field_id, WakeReason::Weather, &mut memory, &ctx)
+            .await
+            .expect("iterate");
+
+        let weather: Vec<Notification> = sent
+            .0
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|n| n.kind == Kind::Weather)
+            .cloned()
+            .collect();
+        assert_eq!(weather.len(), 1, "{weather:?}");
+        let n = &weather[0];
+        assert_eq!((n.severity, n.farmer_id), (Severity::Severe, f.farmer_id));
+        assert!(n.title.starts_with("Storm and heavy rain"), "{}", n.title);
+        assert!(n.body.contains("Up to 60 mm of rain"), "{}", n.body);
+
+        let feed = f.store.feed(f.farmer_id, 5).await.expect("feed");
+        let alert = feed
+            .iter()
+            .find(|i| i.action.as_deref() == Some("weather"))
+            .expect("weather item in the feed");
+        assert_eq!(alert.title, n.title);
+        let state = f
+            .store
+            .field_state(f.field_id)
+            .await
+            .expect("read")
+            .expect("state");
+        let mut told: Vec<&str> = state.weather_alerts.keys().map(String::as_str).collect();
+        told.sort_unstable();
+        assert_eq!(told, ["heavy_rain", "storm"]);
+        assert_ne!(
+            state.last_decision.as_deref(),
+            Some(farm_common::db::WEATHER_ALERT),
+            "the alert is not the field's advice"
+        );
+
+        // The same storm an iteration later: nothing new to tell.
+        iterate(f.field_id, WakeReason::Timer, &mut memory, &ctx)
+            .await
+            .expect("iterate again");
+        let again = sent
+            .0
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|n| n.kind == Kind::Weather)
+            .count();
+        assert_eq!(again, 1);
     }
 
     fn test_config(mqtt: bool) -> farm_common::Config {

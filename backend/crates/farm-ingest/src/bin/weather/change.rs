@@ -1,7 +1,12 @@
 //! When a new forecast is different enough to wake the cell's loops (FR-05).
 
+use std::collections::BTreeSet;
+
 use chrono::{DateTime, Duration, Timelike, Utc};
-use farm_common::model::ForecastHour;
+use farm_common::{
+    model::ForecastHour,
+    weather::{self, AlertKind},
+};
 
 /// Hours ahead compared between the old and new forecast.
 pub const WINDOW: Duration = Duration::hours(24);
@@ -44,8 +49,18 @@ fn summary(hours: &[ForecastHour], now: DateTime<Utc>) -> Option<Summary> {
     })
 }
 
+/// The kinds of severe weather in a forecast's next 48 hours.
+fn severe_kinds(hours: &[ForecastHour], now: DateTime<Utc>) -> BTreeSet<AlertKind> {
+    weather::severe(hours, now)
+        .into_iter()
+        .map(|a| a.kind)
+        .collect()
+}
+
 /// Why `next` should wake the loops, or `None` if it says about the same as `previous` for the
-/// next 24 hours. With no usable previous forecast, the first one always wakes them.
+/// next 24 hours. With no usable previous forecast, the first one always wakes them. Severe
+/// weather the previous forecast did not have (UC-4) wakes them first of all, so the farmers
+/// are told within the minute rather than at the loops' next timer.
 pub fn wake_reason(
     previous: Option<&[ForecastHour]>,
     next: &[ForecastHour],
@@ -55,6 +70,10 @@ pub fn wake_reason(
     let Some(old) = previous.and_then(|p| summary(p, now)) else {
         return Some("first");
     };
+    let had = previous.map(|p| severe_kinds(p, now)).unwrap_or_default();
+    if !severe_kinds(next, now).is_subset(&had) {
+        return Some("severe");
+    }
     let expected = |s: &Summary| s.rain_mm >= RAIN_EXPECTED_MM;
     if expected(&old) != expected(&new) {
         return Some(if expected(&new) {
@@ -138,11 +157,25 @@ mod tests {
     }
 
     #[test]
+    fn new_severe_weather_wakes_once() {
+        let calm = hours(0.0, 30.0);
+        let mut storm = hours(0.0, 30.0);
+        storm[30].wind_kmh = 60.0; // a storm the day after tomorrow, within 48 h
+        assert_eq!(wake_reason(Some(&calm), &storm, now()), Some("severe"));
+        // Still forecast an hour later: the loops already know.
+        assert_eq!(wake_reason(Some(&storm), &storm, now()), None);
+        // Heat on top of the storm is new.
+        let mut both = storm.clone();
+        both[10].temp_c = 39.0;
+        assert_eq!(wake_reason(Some(&storm), &both, now()), Some("severe"));
+    }
+
+    #[test]
     fn only_the_next_24_hours_count() {
         let old = hours(0.0, 30.0);
         let mut new = hours(0.0, 30.0);
         for h in new.iter_mut().skip(24) {
-            h.rain_mm = 10.0; // rain the day after tomorrow
+            h.rain_mm = 1.5; // 36 mm tomorrow: wet, not severe
         }
         assert_eq!(wake_reason(Some(&old), &new, now()), None);
     }

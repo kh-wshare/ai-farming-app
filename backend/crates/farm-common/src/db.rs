@@ -33,6 +33,7 @@ pub struct Store {
 struct Statements {
     get_field_state: PreparedStatement,
     update_field_decision: PreparedStatement,
+    add_weather_alerts: PreparedStatement,
     insert_reading: PreparedStatement,
     update_device_seen: PreparedStatement,
     get_device_field: PreparedStatement,
@@ -300,6 +301,24 @@ pub struct DecisionRecord<'a> {
     pub review_farm: Option<Uuid>,
 }
 
+/// `decision_log.kind` of a severe weather alert.
+pub const WEATHER_ALERT: &str = "weather_alert";
+
+/// A severe weather alert for one field ([`Store::record_alert`]).
+pub struct AlertRecord<'a> {
+    pub field_id: Uuid,
+    pub farmer_id: Option<Uuid>,
+    pub inputs_json: String,
+    pub output_json: String,
+    /// How sure the forecast is; shown with the alert.
+    pub confidence: f32,
+    pub model_version: &'a str,
+    pub title: String,
+    pub reason: String,
+    /// The kinds told about and when each event ends, added to `field_state.weather_alerts`.
+    pub told: HashMap<String, DateTime<Utc>>,
+}
+
 /// A decision waiting for an agronomist (`review_by_farm`, FR-15).
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct ReviewItem {
@@ -337,6 +356,7 @@ struct FieldStateRow {
     hold_kind: Option<String>,
     hold_until: Option<DateTime<Utc>>,
     hold_repeat: Option<bool>,
+    weather_alerts: Option<HashMap<String, DateTime<Utc>>>,
 }
 
 impl Store {
@@ -359,7 +379,10 @@ impl Store {
             get_field_state: prepare(&session, t, Consistency::LocalQuorum, true,
                 "SELECT field_id, farm_id, farmer_id, crop, stage, grid_cell, soil_moisture, last_reading_at, \
                  last_decision, last_decision_id, automation_enabled, auto_threshold, max_litres_day, \
-                 thresholds, hold_kind, hold_until, hold_repeat FROM field_state WHERE field_id = ?").await?,
+                 thresholds, hold_kind, hold_until, hold_repeat, weather_alerts FROM field_state \
+                 WHERE field_id = ?").await?,
+            add_weather_alerts: prepare(&session, t, Consistency::LocalQuorum, true,
+                "UPDATE field_state SET weather_alerts = weather_alerts + ? WHERE field_id = ?").await?,
             update_field_decision: prepare(&session, t, Consistency::LocalQuorum, true,
                 "UPDATE field_state SET last_decision = ?, last_decision_id = ?, last_decided_at = ?, \
                  soil_moisture = ? WHERE field_id = ?").await?,
@@ -528,6 +551,7 @@ impl Store {
             auto_threshold: r.auto_threshold.unwrap_or(0.85),
             max_litres_day: r.max_litres_day.unwrap_or(0.0),
             thresholds: r.thresholds.unwrap_or_default(),
+            weather_alerts: r.weather_alerts.unwrap_or_default(),
         }))
     }
 
@@ -644,6 +668,54 @@ impl Store {
                 reason: d.reason.clone(),
                 confidence: d.confidence,
             })
+            .await?;
+        }
+        Ok(decision_id)
+    }
+
+    /// Records a severe weather alert (UC-4): in the decision log (kind `weather_alert`) and the
+    /// farmer's feed (action `weather`), counted in `alerts_sent`, and remembered in
+    /// `field_state.weather_alerts` so the event is told once. Unlike [`Store::record_decision`]
+    /// it leaves `last_decision` alone: the field's advice has not changed.
+    pub async fn record_alert(&self, a: &AlertRecord<'_>, now: DateTime<Utc>) -> Result<Uuid> {
+        let decision_id = new_timeuuid();
+        let tid = CqlTimeuuid::from(decision_id);
+        let month = timeuuid_month(decision_id).unwrap_or_else(|| month_key(now));
+        let log = self.exec(
+            &self.q.insert_decision,
+            (
+                a.field_id,
+                month.as_str(),
+                tid,
+                WEATHER_ALERT,
+                a.inputs_json.as_str(),
+                a.output_json.as_str(),
+                a.confidence,
+                a.model_version,
+                crate::model::guard::NOT_AN_ACTION,
+            ),
+        );
+        let told = self.exec(&self.q.add_weather_alerts, (&a.told, a.field_id));
+        let counter = self.exec(&self.q.incr_alerts, (a.field_id, now.date_naive()));
+        let (l, t, c) = tokio::join!(log, told, counter);
+        l?;
+        t?;
+        c?;
+        if let Some(farmer_id) = a.farmer_id {
+            self.exec(
+                &self.q.insert_feed,
+                (
+                    farmer_id,
+                    tid,
+                    a.field_id,
+                    tid,
+                    clip(&a.title, FEED_TITLE_MAX).as_ref(),
+                    clip(&a.reason, FEED_REASON_MAX).as_ref(),
+                    a.confidence,
+                    "weather",
+                    None::<f32>,
+                ),
+            )
             .await?;
         }
         Ok(decision_id)

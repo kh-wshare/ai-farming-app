@@ -45,6 +45,8 @@ pub enum Kind {
     Advice,
     /// A valve that did not answer a command.
     Valve,
+    /// Severe weather coming to the farmer's field (UC-4); it is in their feed too.
+    Weather,
 }
 
 impl Kind {
@@ -52,6 +54,7 @@ impl Kind {
         match self {
             Self::Advice => "advice",
             Self::Valve => "valve",
+            Self::Weather => "weather",
         }
     }
 }

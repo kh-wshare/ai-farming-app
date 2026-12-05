@@ -116,6 +116,7 @@ mod tests {
             auto_threshold: 0.85,
             max_litres_day: 4000.0,
             thresholds: HashMap::new(),
+            weather_alerts: Default::default(),
         }
     }
 
